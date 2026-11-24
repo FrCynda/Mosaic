@@ -122,6 +122,8 @@ enum TextKind {
     /// Substring; pre-cased to match the haystack casing. Searched with a prebuilt SIMD finder, not `str::contains`
     /// (which sets its searcher up again for every one of millions of names).
     Plain(memchr::memmem::Finder<'static>),
+    /// A name ending in this (`*.jpg`), pre-cased like `Plain`: a regex for it walks every name from the start.
+    Suffix(String),
     /// Compiled wildcard / whole-word / regex pattern. `on_lower` matches the
     /// pre-folded lowercase haystack (wildcard/whole-word built from lowercased
     /// literals, so case folding is identical to `Plain`); otherwise it matches
@@ -370,6 +372,7 @@ impl Matcher {
                 };
                 match kind {
                     TextKind::Plain(finder) => finder.find(if self.match_case { orig } else { lower }.as_bytes()).is_some(),
+                    TextKind::Suffix(s) => if self.match_case { orig } else { lower }.ends_with(s.as_str()),
                     TextKind::Re { re, on_lower } => {
                         re.is_match(if *on_lower { lower } else { orig })
                     }
@@ -791,6 +794,9 @@ fn text_pred(text: &str, target: TextTarget, opts: &SearchOptions) -> Option<Pre
         };
         if opts.diacritics {
             src = strip_diacritics(&src);
+        }
+        if let Some(rest) = src.strip_prefix('*').filter(|r| has_glob && matches!(target, TextTarget::Name) && !r.is_empty() && !r.contains(['*', '?'])) {
+            return Some(Pred::Text { target, kind: TextKind::Suffix(rest.to_string()) });
         }
         let pattern = if has_glob {
             glob_pattern(&src, glob_anchored(&src, target))
@@ -1627,6 +1633,16 @@ mod tests {
         assert!(!hits(&matcher("!exe:"), "setup.exe", false, None));
         assert!(hits(&matcher("!exe:"), "readme.md", false, None));
         assert!(hits(&matcher("audio:x"), "audio:x", false, None)); // with a value, not the macro
+    }
+
+    #[test]
+    fn leading_star_name_glob_is_a_suffix_match() {
+        let m = matcher("*.jpg");
+        assert!(matches!(&m.root, Some(Expr::Pred(Pred::Text { kind: TextKind::Suffix(_), .. }))));
+        assert!(hits(&m, "a.jpg", false, None) && hits(&m, "A.JPG", false, None) && hits(&m, ".jpg", false, None));
+        assert!(!hits(&m, "a.jpg.txt", false, None) && !hits(&m, "a.jpeg", false, None));
+        assert!(hits(&matcher("*"), "anything", false, None)); // a lone star is still the regex
+        assert!(hits(&matcher("*.j?g"), "a.jpg", false, None));
     }
 
     #[test]

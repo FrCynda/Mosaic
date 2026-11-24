@@ -86,4 +86,17 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
 - **Verified:** build (only the old `banded` warning), 183 tests; `--cli --status` and a `--cli` query through the
   pipe client; service reinstalled (its pipe DACL string goes through `wz` now) and queried as a real standard user
   via `runas /trustlevel:0x20000`: answered.
+- **Commit:** 0edaee2
+
+### 8. `*.jpg`-style name patterns are a suffix check instead of a regex: ~45 ms -> ~11 ms
+- **What:** a name glob that is `*` + a literal (no other wildcard) was compiled to `^[^\]*\.jpg$` and run
+  over all 2.7M names. It is now an `ends_with` on the same pre-folded name (`TextKind::Suffix`), so case and
+  diacritics folding are exactly as before. Every other glob still goes through the regex.
+- **Found by:** timing 11 query shapes over the pipe (2 runs each, cached view dodged). Slowest besides this:
+  `path:system32` ~150 ms (builds every full path); left for a later round.
+- **Numbers (service, ms, 2 runs):** `*.jpg` 64.6/44.2 -> 10.6/13.6; `*.JPG` 52.9/46.1 -> 12.1/9.5; `*.tar.gz`
+  41.8/46.4 -> 9.8/11.2; `*report.pdf` 38.9/35.8 -> 9.3/11.6; control `*.j?g` (still regex) 38.8/51.3 -> 46.6/48.4.
+  Totals identical (37,827 / 37,827 / 18 / 0 / 37,827).
+- **Verified:** unit test (suffix chosen, case-insensitive, `a.jpg.txt` excluded, `*` and `*.j?g` unchanged); 184
+  tests; service reinstalled and timed.
 - **Commit:** (this one)
