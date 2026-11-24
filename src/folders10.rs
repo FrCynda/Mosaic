@@ -90,7 +90,6 @@ fn png(p: &Pixmap) -> Option<Vec<u8>> {
 
 /// Which special folder `path` is, wherever it was moved to.
 fn special(path: &str) -> Option<usize> {
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::*;
     static DIRS: OnceLock<Vec<Option<String>>> = OnceLock::new();
@@ -98,7 +97,7 @@ fn special(path: &str) -> Option<usize> {
         [&FOLDERID_Desktop, &FOLDERID_Downloads, &FOLDERID_Documents, &FOLDERID_Pictures, &FOLDERID_Music, &FOLDERID_Videos]
             .into_iter()
             .map(|id| unsafe {
-                let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+                let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
                 let s = p.to_string().ok();
                 CoTaskMemFree(Some(p.0 as _));
                 s.map(|s| s.trim_end_matches('\\').to_lowercase())

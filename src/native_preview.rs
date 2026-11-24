@@ -11,7 +11,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, BSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HWND as WinHwnd, RECT as WinRect};
+use windows::Win32::Foundation::{COLORREF, HWND as WinHwnd, RECT as WinRect};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION};
 use windows::Win32::Media::MediaFoundation::{
@@ -24,7 +24,7 @@ use windows::Win32::UI::Shell::{
     AssocQueryStringW, IInitializeWithItem, IPreviewHandler, IPreviewHandlerVisuals, IShellItem, SHCreateItemFromParsingName, SHCreateStreamOnFileEx,
     ASSOCF, ASSOCSTR_SHELLEXTENSION,
 };
-use windows61::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::DirectWrite::*;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetStockObject, InvalidateRect, BLACK_BRUSH, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -234,7 +234,7 @@ pub fn trim_video() {
 unsafe fn new_dxgi() -> Option<Shared> {
     let mut dev = None;
     let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, None, flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None).ok()?;
+    D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, Default::default(), flags, None, D3D11_SDK_VERSION, Some(&mut dev), None, None).ok()?;
     let dev = dev?;
     // the engines' threads share it
     if let Ok(mt) = dev.cast::<ID3D11Multithread>() {
@@ -416,7 +416,7 @@ fn mono(g: &Gfx, scale: f64) -> Option<gfx::Format> {
     unsafe {
         let f = g
             .dw
-            .CreateTextFormat(windows61::core::w!("Consolas"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, (12.0 * scale) as f32, windows61::core::w!(""))
+            .CreateTextFormat(windows::core::w!("Consolas"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, (12.0 * scale) as f32, windows::core::w!(""))
             .ok()?;
         let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
         let _ = f.SetIncrementalTabStop((4.0 * 12.0 * 0.55 * scale) as f32); // Consolas is 0.55 em wide
@@ -427,7 +427,7 @@ fn mono(g: &Gfx, scale: f64) -> Option<gfx::Format> {
 /// The icon font Windows' own media controls use.
 fn icons(g: &Gfx, scale: f64) -> Option<gfx::Format> {
     unsafe {
-        g.dw.CreateTextFormat(windows61::core::w!("Segoe MDL2 Assets"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, (14.0 * scale) as f32, windows61::core::w!(""))
+        g.dw.CreateTextFormat(windows::core::w!("Segoe MDL2 Assets"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, (14.0 * scale) as f32, windows::core::w!(""))
             .ok()
     }
 }
@@ -733,7 +733,7 @@ impl Preview {
             let (dot, iid) = (wz(&format!(".{ext}")), wz("{8895b1c6-b41f-4c1c-a562-0d564250836f}"));
             let mut buf = [0u16; 64];
             let mut n = buf.len() as u32;
-            if AssocQueryStringW(ASSOCF(0), ASSOCSTR_SHELLEXTENSION, PCWSTR(dot.as_ptr()), PCWSTR(iid.as_ptr()), PWSTR(buf.as_mut_ptr()), &mut n).is_err() {
+            if AssocQueryStringW(ASSOCF(0), ASSOCSTR_SHELLEXTENSION, PCWSTR(dot.as_ptr()), PCWSTR(iid.as_ptr()), Some(PWSTR(buf.as_mut_ptr())), &mut n).is_err() {
                 return false;
             }
             let Ok(clsid) = CLSIDFromString(PCWSTR(buf.as_ptr())) else { return false };
@@ -745,7 +745,7 @@ impl Preview {
                 || h.cast::<IInitializeWithFile>().is_ok_and(|i| i.Initialize(file, 0).is_ok())
                 || h.cast::<IInitializeWithStream>().is_ok_and(|i| {
                     // STGM_READ | STGM_SHARE_DENY_NONE: the file stays usable while it is previewed
-                    SHCreateStreamOnFileEx(file, 0x40, 0, BOOL(0), None::<&IStream>).and_then(|s| i.Initialize(&s, 0)).is_ok()
+                    SHCreateStreamOnFileEx(file, 0x40, 0, false, None::<&IStream>).and_then(|s| i.Initialize(&s, 0)).is_ok()
                 });
             if !init {
                 return false;
@@ -785,9 +785,9 @@ impl Preview {
                 let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
                 let engine = factory.CreateInstance(0, &at)?;
                 engine.SetSource(&BSTR::from(path))?;
-                let _ = engine.SetLoop(BOOL(!self.audio as i32)); // a video repeats, audio just ends
+                let _ = engine.SetLoop(!self.audio); // a video repeats, audio just ends
                 let _ = engine.SetVolume(self.vol as f64);
-                let _ = engine.SetMuted(BOOL(self.muted as i32));
+                let _ = engine.SetMuted(self.muted);
                 engine.Play()?;
                 Ok(engine)
             };
@@ -856,7 +856,7 @@ impl Preview {
         if let Some(p) = &self.player {
             unsafe {
                 let _ = p.SetVolume(self.vol as f64);
-                let _ = p.SetMuted(BOOL(self.muted as i32));
+                let _ = p.SetMuted(self.muted);
             }
         }
         unsafe { InvalidateRect(self.hwnd, null(), 0) };

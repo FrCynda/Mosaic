@@ -105,7 +105,7 @@ fn thumbnail_here(path: &str, size: i32, icon_only: bool) -> Option<Vec<u8>> {
         let flags = SIIGBF(if icon_only { 0x1 | 0x4 } else { 0x1 }); // BIGGERSIZEOK [| ICONONLY]
         let hbm = f.GetImage(SIZE { cx: size, cy: size }, flags).ok()?;
         let png = bitmap_png(hbm);
-        let _ = DeleteObject(hbm);
+        let _ = DeleteObject(hbm.into());
         png
     }
 }
@@ -173,7 +173,7 @@ unsafe fn bitmap_png(hbm: HBITMAP) -> Option<Vec<u8>> {
 /// A bitmap's pixels as premultiplied BGRA (opaque when it has no alpha at all), with its width and height.
 unsafe fn bitmap_bgra(hbm: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
     let mut bm: BITMAP = zeroed();
-    if GetObjectW(hbm, size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0 {
+    if GetObjectW(hbm.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) == 0 {
         return None;
     }
     let (w, h) = (bm.bmWidth as usize, bm.bmHeight as usize);
@@ -897,7 +897,7 @@ pub fn drag_out(paths: &[&str], host: isize, image: Option<(Vec<u8>, i32, i32)>)
                     let di = SHDRAGIMAGE { sizeDragImage: SIZE { cx: w, cy: ht }, ptOffset: POINT { x: w / 2, y: ht * 3 / 4 }, hbmpDragImage: bm, crColorKey: COLORREF(0xFFFF_FFFF) };
                     set = h.InitializeFromBitmap(&di, &data).is_ok(); // the helper owns the bitmap now
                     if !set {
-                        let _ = DeleteObject(bm);
+                        let _ = DeleteObject(bm.into());
                     }
                 }
             }

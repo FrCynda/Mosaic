@@ -39,6 +39,18 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
 ### 3. `distinct:`/`unique:` with no field or an unknown one no longer empties the results
 - **What:** the operator was dropped from the query only when its field was valid; otherwise the whole word stayed
   in and was searched as text, which no name contains. So typing `unique:` (before the field) blanked the list.
+- **Commit:** 9c5d7c1
 - **Verified:** real service reinstalled: `audio: distinct:bogus` and `audio: unique:` -> 6472 (all audio, as the
   operator's own comment and test promised); `audio: distinct:ext` still 7. The "before" of 0 is from reading the
   code (the uncleaned query), not measured.
+
+### 4. One `windows` crate (0.61) instead of two (0.58 + 0.61 renamed `windows61`)
+- **What:** the Direct2D code used `windows` 0.61 as `windows61`, everything else 0.58. Everything is now on 0.61;
+  the 0.58 copy and its dependency tree are gone. 10 call sites changed for 0.61's API (optional handles take `None`,
+  `BOOL` args are `bool`, `HBITMAP` -> `HGDIOBJ` via `.into()`, `PROPERTYKEY` moved to `Foundation`).
+- **Numbers:** `windows*` packages in Cargo.lock 34 -> 28; release exe 10,527,232 -> 10,526,208 bytes; Cargo.lock -60 lines.
+- **Verified:** build (only the old `banded` warning), 181 tests; throwaway in-process test of the changed paths:
+  `thumbnail_here` still returns valid PNGs (exe icon 8.3 KB, photo 12.5 KB, folder 6.6 KB; exercises
+  `GetObjectW`/`DeleteObject`), known folders resolve (6/6, Downloads and Desktop exist). The Media Foundation
+  `SetLoop`/`SetMuted` and `D3D11CreateDevice` edits are type-only (same values passed); not exercised live.
+- **Commit:** (this one)

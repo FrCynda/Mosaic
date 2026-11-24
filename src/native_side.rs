@@ -6,7 +6,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ptr::{null, null_mut};
 
-use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_Screenshots, FOLDERID_Videos, KF_FLAG_DEFAULT};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -176,7 +175,7 @@ pub fn kind_dir(kind: u8) -> Option<String> {
 
 fn known(id: &windows::core::GUID, label: &str) -> Option<Item> {
     unsafe {
-        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
         let path = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as _));
         Some(Item { space: None, kind: Kind::Place, label: label.into(), target: path?, mosaic: true, icon: String::new() })
@@ -200,7 +199,8 @@ unsafe fn qa_pinned() -> Vec<(windows::Win32::UI::Shell::IShellItem, String)> {
 /// Everything in Quick access that has a path (pinned, frequent and recent, or `pinned_only`), in its order.
 unsafe fn qa_items(pinned_only: bool) -> Vec<(windows::Win32::UI::Shell::IShellItem, String)> {
     use windows::core::{w, Interface};
-    use windows::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName;
     use windows::Win32::UI::Shell::{BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
     let mut out = Vec::new();
     let mut pinned = PROPERTYKEY::default();

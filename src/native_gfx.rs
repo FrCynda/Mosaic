@@ -3,12 +3,12 @@
 
 use std::ffi::c_void;
 
-use windows61::core::{w, Result, PCWSTR};
-use windows61::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
-use windows61::Win32::Graphics::Direct2D::Common::*;
-use windows61::Win32::Graphics::Direct2D::*;
-use windows61::Win32::Graphics::DirectWrite::*;
-use windows61::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Vector2;
 use windows_sys::Win32::Foundation::RECT;
 
@@ -293,8 +293,8 @@ impl Canvas {
                     return false;
                 }
                 let m = Mem { dc, bmp, old: SelectObject(dc, bmp), w, h };
-                let b = windows61::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
-                if self.dc_rt.as_ref().unwrap().BindDC(windows61::Win32::Graphics::Gdi::HDC(m.dc), &b).is_err() {
+                let b = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
+                if self.dc_rt.as_ref().unwrap().BindDC(windows::Win32::Graphics::Gdi::HDC(m.dc), &b).is_err() {
                     return false;
                 }
                 self.mem = Some(m);
@@ -342,8 +342,8 @@ impl Canvas {
                 self.dc_rt = Some(rt);
             }
             let rt = self.dc_rt.as_ref().unwrap();
-            let r = windows61::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
-            if rt.BindDC(windows61::Win32::Graphics::Gdi::HDC(dc), &r).is_err() {
+            let r = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
+            if rt.BindDC(windows::Win32::Graphics::Gdi::HDC(dc), &r).is_err() {
                 return false;
             }
             rt.BeginDraw();
@@ -703,7 +703,7 @@ mod tests {
     #[test]
     fn bitmap_outlives_its_software_target() {
         unsafe {
-            use windows61::Win32::Graphics::Gdi::*;
+            use windows::Win32::Graphics::Gdi::*;
             let f = factory().unwrap();
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -715,7 +715,7 @@ mod tests {
             let dc = CreateCompatibleDC(None);
             let bm = CreateCompatibleBitmap(GetDC(None), 64, 64);
             SelectObject(dc, bm.into());
-            let r = windows61::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 };
+            let r = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 };
             let a = f.CreateDCRenderTarget(&props).unwrap();
             a.BindDC(dc, &r).unwrap();
             let px = vec![255u8; 16 * 16 * 4];

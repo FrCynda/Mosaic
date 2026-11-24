@@ -6379,7 +6379,7 @@ impl Ui {
             hl(&dir, &row.dir);
             let size = g.layout(&row.size_s, &g.f.reg, width(2), lh)?;
             unsafe {
-                let _ = size.SetTextAlignment(windows61::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING);
+                let _ = size.SetTextAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING);
             }
             vec![
                 name,
