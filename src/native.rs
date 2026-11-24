@@ -5986,20 +5986,11 @@ impl Ui {
     }
 
     // -- painting
-    fn paint_main(&mut self, dc: HDC, paint: &RECT) {
+    fn paint_main(&mut self) {
         self.tab_icons();
-        if !self.cm.banded {
-            if self.cm.begin() {
-                self.paint_band();
-                self.cm.end();
-            }
-            return;
-        }
-        for band in self.cm.bands(dc, paint) {
-            if self.cm.begin_band(&band) {
-                self.paint_band();
-                self.cm.end_band(dc);
-            }
+        if self.cm.begin() {
+            self.paint_band();
+            self.cm.end();
         }
     }
     /// One piece of what [`Self::paint_main`] paints: all of it, clipped to that piece.
@@ -8223,7 +8214,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             BeginPaint(h, &mut ps);
-            with(|u| u.paint_main(ps.hdc, &ps.rcPaint));
+            with(|u| u.paint_main());
             MAIN_DRAWN.set(true);
             EndPaint(h, &ps);
             if CLOAKED.get() {
