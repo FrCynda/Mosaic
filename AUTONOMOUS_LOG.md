@@ -111,3 +111,15 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
   slower (every ancestor goes into the table). (3) chunk size 8K/32K/64K/128K: 147-189 ms, noise.
 - **Next, if wanted:** a profiler run to see where the time actually goes; an index-wide folder-path table
   would cost tens of MB of memory, so not without asking.
+
+### 10. Name wildcards that still need a regex drop a `*` at either end (`*.j?g` ~48 -> ~29 ms)
+- **What:** a name has no `\`, so a leading `^[^\]*` or trailing `[^\]*$` in a name glob's regex constrains
+  nothing; without them the regex engine searches for the literal part instead of trying every start.
+  `*.j?g` -> `\.j.g$`, `re?ort*` -> `^re.ort`. Path globs are untouched.
+- **Numbers (service, ms, before 2 runs -> after 2 runs x2 passes):** `*.j?g` 88.2/48.4 -> 34.5/27.7, 46.1/29.9;
+  `*setup?.exe` 41.7/42.0 -> 24.6/23.7, 22.0/24.9; `re?ort*` 34.6/28.4 -> 25.2/23.8, 27.1/30.0; `*r?port*`
+  46.3/41.8 -> 33.6/38.0, 36.7/37.3; `win*` 34.5/31.4 -> 28.2/28.3, 30.7/36.0. Totals identical (37,827 / 0 /
+  1,569 / 4,115 / 18,725 / 4,805). Leading-star patterns gain ~40%, the rest 10-20% (near noise).
+- **Verified:** unit test (anchoring kept: `*.j?g` rejects `a.jpg.txt`, `re?ort*` rejects `my report.pdf`,
+  `a*b` rejects `a-b-c`); 184 tests; service reinstalled and timed.
+- **Commit:** (this one)

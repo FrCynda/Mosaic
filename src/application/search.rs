@@ -799,7 +799,15 @@ fn text_pred(text: &str, target: TextTarget, opts: &SearchOptions) -> Option<Pre
             return Some(Pred::Text { target, kind: TextKind::Suffix(rest.to_string()) });
         }
         let pattern = if has_glob {
-            glob_pattern(&src, glob_anchored(&src, target))
+            let p = glob_pattern(&src, glob_anchored(&src, target));
+            // a name has no `\`, so a `*` at either end anchors nothing: without it the regex can search for its
+            // literal part instead of trying every start (`*.j?g` ~45 ms over 2.7M names)
+            if matches!(target, TextTarget::Name) {
+                let p = p.strip_prefix(r"^[^\\]*").unwrap_or(&p);
+                p.strip_suffix(r"[^\\]*$").unwrap_or(p).to_string()
+            } else {
+                p
+            }
         } else {
             word_pattern(&src)
         };
@@ -1643,6 +1651,11 @@ mod tests {
         assert!(!hits(&m, "a.jpg.txt", false, None) && !hits(&m, "a.jpeg", false, None));
         assert!(hits(&matcher("*"), "anything", false, None)); // a lone star is still the regex
         assert!(hits(&matcher("*.j?g"), "a.jpg", false, None));
+        // a star at either end of a regex name glob is dropped, the anchoring it leaves still holds
+        assert!(!hits(&matcher("*.j?g"), "a.jpg.txt", false, None) && !hits(&matcher("*.j?g"), "a.jpeg", false, None));
+        assert!(hits(&matcher("re?ort*"), "report.pdf", false, None) && !hits(&matcher("re?ort*"), "my report.pdf", false, None));
+        assert!(hits(&matcher("*r?port*"), "my report.pdf", false, None) && !hits(&matcher("*r?port*"), "rport", false, None));
+        assert!(hits(&matcher("a*b"), "a-b", false, None) && !hits(&matcher("a*b"), "a-b-c", false, None));
     }
 
     #[test]
