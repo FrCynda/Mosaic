@@ -112,6 +112,34 @@ impl PipeConnection {
     pub fn canceller(&self) -> PipeCanceller {
         PipeCanceller(self.handle)
     }
+
+    /// The connected client's token (identification level, as the client opens the pipe with), for checking what
+    /// that user may see. Server side only, and only after a read: Windows won't impersonate a client that sent nothing.
+    pub fn client_token(&self) -> Option<ClientToken> {
+        use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
+        use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+        // SAFETY: a connected pipe handle; the thread reverts to the service's own identity before returning.
+        unsafe {
+            if ImpersonateNamedPipeClient(self.handle) == 0 {
+                return None;
+            }
+            let mut tok: HANDLE = ptr::null_mut();
+            let ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut tok);
+            RevertToSelf();
+            (ok != 0).then_some(ClientToken(tok))
+        }
+    }
+}
+
+/// A pipe client's token, closed on drop.
+pub struct ClientToken(pub HANDLE);
+
+impl Drop for ClientToken {
+    fn drop(&mut self) {
+        // SAFETY: opened by `client_token`, closed once.
+        unsafe { CloseHandle(self.0) };
+    }
 }
 
 impl Drop for PipeConnection {

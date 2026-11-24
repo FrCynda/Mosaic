@@ -327,8 +327,27 @@ pub fn link_target(lnk: &str) -> Option<String> {
 pub fn url_target(url: &str) -> Option<String> {
     let text = std::fs::read_to_string(url).ok()?;
     let v = text.lines().find_map(|l| l.trim().strip_prefix("URL="))?;
-    let p = v.strip_prefix("file:///")?.replace('/', "\\");
-    Some(p.replace("%20", " "))
+    Some(percent_decode(v.strip_prefix("file:///")?).replace('/', "\\"))
+}
+
+/// `%XX` escapes to their bytes, read as UTF-8 (`%C3%A9` is `é`); a malformed escape stays as written.
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match (b[i], b.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())) {
+            (b'%', Some(x)) => {
+                out.push(x);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// A shell location with no path (This PC, Network, …) by its `shell:::{CLSID}` name.
@@ -960,6 +979,12 @@ pub fn properties(path: String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn url_escapes_decode_as_utf8() {
+        assert_eq!(super::percent_decode("C:/a%20b/caf%C3%A9%23/100%"), "C:/a b/café#/100%");
+        assert_eq!(super::percent_decode("x%zz"), "x%zz");
+    }
+
     #[test]
     fn menu_labels_lose_their_access_keys() {
         assert_eq!(super::menu_label("Open &with\tCtrl+O"), ("Open with".into(), "Ctrl+O".into()));

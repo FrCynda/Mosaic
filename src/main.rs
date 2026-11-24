@@ -617,7 +617,28 @@ mod cli {
     }
 }
 
+/// `panic = "abort"` ends the process with no trace: note each panic first, in `crash.log` beside the app's other
+/// data (the service's under `%ProgramData%`, as it runs as SYSTEM). Appended; started over past 256 KB.
+fn log_panics() {
+    let service = std::env::args().any(|a| a == "--service");
+    let base = std::env::var_os(if service { "ProgramData" } else { "LOCALAPPDATA" }).unwrap_or_default();
+    let path = PathBuf::from(base).join("Mosaic").join("crash.log");
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
+        let fresh = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(!fresh).write(true).truncate(fresh).open(&path) {
+            let args: Vec<String> = std::env::args().skip(1).take(2).collect();
+            let thread = std::thread::current().name().unwrap_or("?").to_string();
+            let _ = writeln!(f, "{} v{} [{}] thread {thread}: {info}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), env!("CARGO_PKG_VERSION"), args.join(" "));
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    log_panics();
     // out-of-process content extraction: a misbehaving IFilter DLL takes down this throwaway
     // child, not the indexer — same crash-isolation reasoning as IPreviewHandler in native_preview.rs
     if let Some(k) = std::env::args().position(|a| a == "--extract") {

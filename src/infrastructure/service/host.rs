@@ -24,6 +24,7 @@ use crate::application::ipc::{Request, Response, PIPE_NAME, PROTOCOL_VERSION};
 use crate::infrastructure::indexing::Indexer;
 use crate::infrastructure::service::framing::{read_frame, write_frame, MAX_REQUEST};
 use crate::infrastructure::service::pipe::{PipeConnection, PipeServer};
+use crate::infrastructure::service::security::can_read;
 
 /// The service's registered name (the key under SCM, and the `sc query` target).
 pub const SERVICE_NAME: &str = "AllTheThingsSvc";
@@ -278,9 +279,11 @@ fn handle_connection(conn: &mut PipeConnection, indexer: &Indexer) -> std::io::R
         }
         Request::Content { query, limit } => {
             LAST_SEARCH.store(uptime_s(), Ordering::Relaxed);
-            match crate::contentindex::search(&query, limit.min(MAX_SERVICE_HITS)) {
-                Ok(hits) => Response::Content(hits.into_iter().map(|(p, _)| p).collect()),
-                Err(e) => Response::Error(e),
+            // only files the caller could open themselves: the index holds every user's text
+            match (conn.client_token(), crate::contentindex::search(&query, limit.min(MAX_SERVICE_HITS))) {
+                (Some(tok), Ok(hits)) => Response::Content(hits.into_iter().map(|(p, _)| p).filter(|p| can_read(&tok, p)).collect()),
+                (None, Ok(_)) => Response::Error("could not identify the caller".into()),
+                (_, Err(e)) => Response::Error(e),
             }
         }
         Request::Status => Response::Status(indexer.status()),

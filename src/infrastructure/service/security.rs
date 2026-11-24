@@ -66,6 +66,44 @@ impl PipeSecurity {
     }
 }
 
+/// May `client` read the contents of `path`? The service reads every file as SYSTEM; this keeps a content search
+/// from telling a user which words are in files they couldn't open themselves. Checks the file's own DACL (the
+/// caller's traverse privilege skips the folders above); fails closed when the descriptor can't be read.
+pub fn can_read(client: &super::pipe::ClientToken, path: &str) -> bool {
+    use windows_sys::Win32::Security::{
+        AccessCheck, GetFileSecurityW, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_DATA,
+    };
+    let w: Vec<u16> = path.encode_utf16().chain(once(0)).collect();
+    let info = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    // SAFETY: a NUL-terminated path; the descriptor buffer is sized by the first call and u64-aligned.
+    unsafe {
+        let mut len = 0u32;
+        GetFileSecurityW(w.as_ptr(), info, ptr::null_mut(), 0, &mut len);
+        if len == 0 {
+            return false;
+        }
+        let mut sd = vec![0u64; (len as usize).div_ceil(8)];
+        if GetFileSecurityW(w.as_ptr(), info, sd.as_mut_ptr().cast(), len, &mut len) == 0 {
+            return false;
+        }
+        let mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ,
+            GenericWrite: FILE_GENERIC_WRITE,
+            GenericExecute: FILE_GENERIC_EXECUTE,
+            GenericAll: FILE_ALL_ACCESS,
+        };
+        let mut privs: PRIVILEGE_SET = std::mem::zeroed();
+        let mut privs_len = size_of::<PRIVILEGE_SET>() as u32;
+        let (mut granted, mut status) = (0u32, 0i32);
+        AccessCheck(sd.as_mut_ptr().cast(), client.0, FILE_READ_DATA, &mapping, &mut privs, &mut privs_len, &mut granted, &mut status) != 0
+            && status != 0
+    }
+}
+
 impl Drop for PipeSecurity {
     fn drop(&mut self) {
         // SAFETY: `descriptor` was allocated by the conversion call above.
