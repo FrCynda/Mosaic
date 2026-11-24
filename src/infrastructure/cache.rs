@@ -82,6 +82,9 @@ pub fn load_from(path: &std::path::Path, drive: char) -> Option<Snapshot> {
     if z.read(&mut [0u8; 1]).ok()? != 0 {
         return None;
     }
+    if !crate::application::index::names_fit(&recs, &names) {
+        return None;
+    }
     let (next_usn, log) = read_log(&path.with_extension("log"), u64_at(24) as i64);
     Some(Snapshot { volume_serial: u32_at(8), journal_id: u64_at(16), next_usn, recs, names, log })
 }

@@ -387,6 +387,24 @@ fn new_rec(r: &RawRecord) -> Option<Rec> {
     )
 }
 
+/// Do all of `recs`' names lie inside `names`, as whole UTF-8? Name reads skip both checks (`lower`, `name`), so a
+/// cache that passed its checksum but was written wrong (a bug) is rescanned instead of read past its end.
+pub fn names_fit(recs: &[Rec], names: &[u8]) -> bool {
+    let utf8 = |b: &[u8]| std::str::from_utf8(b).is_ok();
+    recs.iter().all(|r| {
+        let (s, n) = (r.name as usize, r.lower_len());
+        names.get(s..s + n).is_some_and(utf8)
+            && match r.case_kind() {
+                CASE_MASK => s + n + n.div_ceil(8) <= names.len(),
+                CASE_FULL => names
+                    .get(s + n..s + n + 2)
+                    .and_then(|l| names.get(s + n + 2..s + n + 2 + u16::from_le_bytes([l[0], l[1]]) as usize))
+                    .is_some_and(utf8),
+                _ => true,
+            }
+    })
+}
+
 /// Retire entries whose parent chain never reaches the drive root (leftovers of deleted folders, such as Windows
 /// Update's pending deletes in WinSxS): they have no real path, so they'd list as drive-root items.
 pub fn drop_orphans(recs: &mut [Rec]) {
@@ -1325,6 +1343,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn names_past_the_arena_or_not_utf8_are_caught() {
+        let rec = |at: u32, len: u32| {
+            let mut r = Rec::default();
+            r.set_name((at, len));
+            r
+        };
+        assert!(names_fit(&[rec(0, 3), rec(1, 2)], b"abc"));
+        assert!(!names_fit(&[rec(2, 3)], b"abc"));
+        assert!(!names_fit(&[rec(0, 2)], &[b'a', 0xC3]));
+        let mut full = rec(0, 1);
+        full.set_name((0, 1 | CASE_FULL << CASE_SHIFT));
+        assert!(names_fit(&[full], &[b'a', 1, 0, b'A']));
+        assert!(!names_fit(&[full], &[b'a', 5, 0, b'A']));
+    }
 
     fn raw(record: u64, parent: u64, name: &str) -> RawRecord {
         RawRecord {
