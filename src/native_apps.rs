@@ -170,7 +170,7 @@ impl Dlg {
         if inside(&g.done) {
             return Some(Hot::Done);
         }
-        if let Some(i) = g.seg.iter().position(|r| inside(r)) {
+        if let Some(i) = g.seg.iter().position(&inside) {
             return Some(Hot::Mode(MODES[i]));
         }
         if mode() != Mode::Custom {

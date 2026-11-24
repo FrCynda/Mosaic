@@ -502,7 +502,7 @@ fn set_folder_view(main: HWND, dir: &str, kind: &'static str, v: FolderView) {
     });
     let mut q = BAGS_DUE.lock().unwrap_or_else(|e| e.into_inner());
     q.retain(|b| !b.0.eq_ignore_ascii_case(dir));
-    q.push((dir.to_string(), kind.into(), v));
+    q.push((dir.to_string(), kind, v));
     unsafe { SetTimer(main, T_VIEWS, 1000, None) };
 }
 fn now_secs() -> u64 {
@@ -1075,9 +1075,8 @@ fn list_of(q: &str) -> Option<&'static (&'static str, &'static str, &'static str
 /// What a tab is called: the folder it lists (and any words narrowing it), All, Home, or its search.
 fn place_name(q: &str) -> String {
     let q = q.trim();
-    match q {
-        "" => return t("side.all").into(),
-        _ => {}
+    if q.is_empty() {
+        return t("side.all").into();
     }
     if let Some(l) = list_of(q) {
         return t(l.1).into();
@@ -1812,8 +1811,8 @@ unsafe fn window(args: Vec<String>) {
         let pane = preview::create(main, scale);
         let side = side::create(main, scale, &get("sidebar"));
         // what a screen reader calls these panes (they draw everything themselves, so have no other name)
-        SetWindowTextW(pane, wz(&t("toolbar.preview")).as_ptr());
-        SetWindowTextW(side, wz(&t("toolbar.sidebar")).as_ptr());
+        SetWindowTextW(pane, wz(t("toolbar.preview")).as_ptr());
+        SetWindowTextW(side, wz(t("toolbar.sidebar")).as_ptr());
         // language is fixed for the process's lifetime (set from settings above, no in-app switcher), so RTL fonts
         // can be built once here rather than needing a rebuild-on-switch path.
         let rtl = crate::i18n::rtl();

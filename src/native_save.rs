@@ -970,7 +970,7 @@ unsafe fn commit_save(main: HWND, dlg: HWND, e: HWND, typed: &str, dir: Option<S
                 return;
             }
             // the old one to the Recycle Bin first: the dialog then has nothing to ask
-            if crate::infrastructure::fileops::delete_many(&[path.clone()], true).is_err() {
+            if crate::infrastructure::fileops::delete_many(std::slice::from_ref(&path), true).is_err() {
                 return say(main, t("save.cant_replace"));
             }
         }
@@ -1175,7 +1175,7 @@ pub(super) fn set_explorer(v: bool) {
     let exe = exe.display().to_string();
     for k in FOLDER_KEYS {
         if v {
-            set(&format!("{k}\\{VERB}"), None, &t("explorer.verb"));
+            set(&format!("{k}\\{VERB}"), None, t("explorer.verb"));
             set(&format!("{k}\\{VERB}"), Some("Icon"), &exe);
             set(&format!("{k}\\{VERB}\\command"), None, &format!("\"{exe}\" --open \"%1\""));
             set(k, None, VERB);

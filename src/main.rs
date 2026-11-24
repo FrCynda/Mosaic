@@ -202,7 +202,6 @@ fn options(a: &SearchArgs, offset: usize, limit: usize) -> SearchOptions {
         diacritics: a.diacritics,
         show_hidden: a.hidden,
         show_system: a.system,
-        ..SearchOptions::default()
     }
 }
 
@@ -712,15 +711,9 @@ fn main() {
         return;
     }
     // started under another name (a dev build): run as mosaic.exe, a copy with its own name and icon
-    {
-        match native::native_exe().and_then(|p| std::process::Command::new(p).args(&args[1..]).spawn()) {
-            Ok(_) => return,
-            Err(_) => {
-                // exe copy failed (read-only folder, or the copy is running and locked): run here instead
-                native::app_id("local.mosaic.native");
-                native::run();
-                return;
-            }
-        }
+    if native::native_exe().and_then(|p| std::process::Command::new(p).args(&args[1..]).spawn()).is_err() {
+        // exe copy failed (read-only folder, or the copy is running and locked): run here instead
+        native::app_id("local.mosaic.native");
+        native::run();
     }
 }

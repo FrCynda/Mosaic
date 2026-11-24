@@ -1,5 +1,19 @@
 # Autonomous improvement log
 
+## Final summary
+15 commits, then stopped as the loop prompt says. Nothing pushed, tagged, released or version-bumped.
+- **Search features (no UI):** type shortcuts `audio:` `video:` `pic:` `doc:` `zip:` `exe:` `code:`; `count:N`;
+  rolling dates `dm:past3days` / `last2weeks`; size words `size:tiny` ... `gigantic`; `distinct:` with a bad field
+  no longer empties the results.
+- **Speed:** name wildcards without a regex: `*.jpg` ~45 -> ~11 ms, `win*` ~27 -> ~10 ms, `*win*` ~31 -> ~14 ms,
+  `*.j?g` ~48 -> ~29 ms. Service start does ~500 ms less CPU work: cache name check ~32 -> ~6 ms, name sort
+  (`from_parts`) ~690 -> ~220 ms. Restart-to-ready over the pipe stayed ~2.7 s: dominated elsewhere.
+- **Code health:** one `windows` crate (0.61) instead of two (34 -> 28 `windows*` packages in the lock); one
+  UTF-16 helper instead of five copies; 11 clippy lints fixed by hand (51 -> 40, the rest are style).
+- **Tried and dropped:** `path:` speed-ups (three ways, none faster); clippy's automatic fixes (break the build).
+- **Not changed on purpose:** the 15 MB change log replayed at start (~460 ms) folds into the snapshot only once
+  it outgrows half of it: that's the SSD-write saving, working as designed.
+
 Branch `autonomous`, started from `audit-fixes` on 2026-11-24. Rules: one change per commit, build + tests pass,
 verified in the real app/service where it applies. Nothing pushed, tagged or released.
 
@@ -9,6 +23,8 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
 ## Ideas needing approval
 - The in-app help (`native_help.rs`) doesn't list the new `audio:`/`pic:`/… shortcuts; adding them changes help text
   in 75 languages.
+- `path:` searches (~130-150 ms) are dominated by building folder paths: a profiler run, or a folder-path table
+  (tens of MB more memory) would be the next steps. See round 9.
 - `Canvas::banded` (`native_gfx.rs:223`) is unused since the History work: delete it, or is it about to be used?
 
 ## Rounds
@@ -155,4 +171,14 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
   time is dominated by something outside this path (journal catch-up, service start). The CPU saved is real.
 - **Verified:** 184 tests; service reinstalled, ready, `win*`, `*.jpg`, `path:system32`, `size:gigantic` answered
   with the same totals as before.
+- **Commit:** b3cb128
+
+### 14. Hand-fixed clippy lints that had an unambiguous fix (51 -> 40 warnings)
+- **What:** needless `return`s and a `match` on `Ok(_) => return` in `main` become one `if ... is_err()`; a
+  no-op `..SearchOptions::default()`; a `match` used as an equality test; `&` on values passed straight on;
+  `.into()` to the same type; `[path.clone()]` -> `slice::from_ref`; a redundant closure; `sort_by` -> `sort_by_key`.
+  13 lines in, 21 out. Left: `chunks_exact` -> `as_chunks` (the automatic fix broke the build), complex-type and
+  variant-size notes, and the `native_drop` `if` with identical blocks, which mirrors Explorer's rules on purpose.
+- **Verified:** build with no new warnings, 184 tests; `--cli` search and `--status` answered (`ready 2740293`).
+  `native.rs` is stored with CRLF: sed stripped them once, so it was restored and edited byte-exact.
 - **Commit:** (this one)

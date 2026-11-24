@@ -103,7 +103,7 @@ fn windows() -> Vec<(bool, String)> {
         std::thread::spawn(|| {
             let at = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Recent");
             let mut links: Vec<_> = std::fs::read_dir(at).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))).filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
-            links.sort_by(|a, b| b.0.cmp(&a.0));
+            links.sort_by_key(|l| std::cmp::Reverse(l.0));
             let v: Vec<(bool, String)> = links.iter().take(MAX).filter_map(|(_, l)| crate::shell::link_target(l.to_str()?)).filter_map(|t| Some((std::fs::metadata(&t).ok()?.is_dir(), t))).collect();
             let old = WIN.lock().replace((Instant::now(), v.clone()));
             if old.is_none_or(|o| o.1 != v) {
