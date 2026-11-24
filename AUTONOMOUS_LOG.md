@@ -89,7 +89,7 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
 - **Commit:** 0edaee2
 
 ### 8. `*.jpg`-style name patterns are a suffix check instead of a regex: ~45 ms -> ~11 ms
-- **What:** a name glob that is `*` + a literal (no other wildcard) was compiled to `^[^\]*\.jpg$` and run
+- **What:** a name glob that is `*` + a literal (no other wildcard) was compiled to `^[^\\]*\.jpg$` and run
   over all 2.7M names. It is now an `ends_with` on the same pre-folded name (`TextKind::Suffix`), so case and
   diacritics folding are exactly as before. Every other glob still goes through the regex.
 - **Found by:** timing 11 query shapes over the pipe (2 runs each, cached view dodged). Slowest besides this:
@@ -99,4 +99,15 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
   Totals identical (37,827 / 37,827 / 18 / 0 / 37,827).
 - **Verified:** unit test (suffix chosen, case-insensitive, `a.jpg.txt` excluded, `*` and `*.j?g` unchanged); 184
   tests; service reinstalled and timed.
-- **Commit:** (this one)
+- **Commit:** 94dd46f
+
+### 9. `path:` searches (~130-150 ms): three tries, none faster, all reverted (no commit of code)
+- **Measured:** in-process on a copy of the real C: index (2.73M entries, 366k folders), 5 runs each, median:
+  `path:system32` 150 ms, `path:zzqqxx` (no hits) 132 ms, `win` 13 ms. So nearly all of it is putting paths
+  together, not matching. Entries come in disk order, so the per-chunk folder cache builds 1.13M folder paths
+  (11.3M names walked) for 366k folders.
+- **Tried:** (1) skip the hash lookup while the folder repeats: 153-160 ms, no change. (2) each folder's path
+  from its parent's cached one (checked equal to `build_path` for all 365,907 folders, both cases): 190-225 ms,
+  slower (every ancestor goes into the table). (3) chunk size 8K/32K/64K/128K: 147-189 ms, noise.
+- **Next, if wanted:** a profiler run to see where the time actually goes; an index-wide folder-path table
+  would cost tens of MB of memory, so not without asking.
