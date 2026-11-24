@@ -72,6 +72,9 @@ impl ServiceClient {
     fn exchange(&self, request: &Request) -> io::Result<Response> {
         // Fail fast (ZERO timeout): a dead service should degrade now, not stall.
         let mut conn = connect(PIPE_NAME, Duration::ZERO)?;
+        if !conn.server_is_service() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the pipe is not served by the Mosaic service"));
+        }
         write_frame(&mut conn, request)?;
         read_frame(&mut conn, MAX_RESPONSE)
     }
