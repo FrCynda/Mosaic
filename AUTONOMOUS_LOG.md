@@ -142,4 +142,17 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
   32.2 / 31.6 ms -> 6.5 / 5.9 ms; whole `load_from` 184 / 185 ms -> 149 / 153 ms.
 - **Verified:** the bad-cache test (`names_past_the_arena_or_not_utf8_are_caught`) and all 184 tests; service
   reinstalled: running, `--cli --status` ready with 2,739,780 entries, a query answered.
+- **Commit:** da5816d
+
+### 13. The name sort at load and on rebuilds is a merge sort: `from_parts` ~690 -> ~223 ms per service start
+- **What:** `live_name_order` used `par_sort_unstable_by`; now `par_sort_by`. Entries already sit in name order
+  except those added since the last rebuild, and the merge sort runs along what's already sorted; the unstable
+  sort gained nothing from that. One word, plus the comment.
+- **Numbers (in-process, fresh copy of the live C: cache + its 15 MB change log, 2.74M entries, 2 runs each):**
+  `from_parts` 669 / 715 ms -> 222 / 224 ms (its sort alone ~400 -> ~19 ms); on shuffled input the two sorts
+  tie (~540 ms), so nothing gets slower. Load (~330 ms) and log replay (~460 ms) unchanged.
+- **End to end:** service restart-to-ready over the pipe 3045 / 2714 ms -> 2726 / 2712 ms: within noise, so that
+  time is dominated by something outside this path (journal catch-up, service start). The CPU saved is real.
+- **Verified:** 184 tests; service reinstalled, ready, `win*`, `*.jpg`, `path:system32`, `size:gigantic` answered
+  with the same totals as before.
 - **Commit:** (this one)

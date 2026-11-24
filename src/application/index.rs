@@ -621,11 +621,13 @@ impl SearchIndex {
         self.dead + (self.recs.len() - self.sorted) >= REBUILD_AT
     }
 
-    /// Live positions sorted by name, for [`Self::rebuild`]. Takes `&self` so it can run under a read lock:
-    /// sorting ~2M names takes ~150 ms, and a write lock would stall every search meanwhile.
+    /// Live positions sorted by name, for [`Self::rebuild`]. Takes `&self` so it can run under a read lock: a
+    /// write lock would stall every search meanwhile. A merge sort, which runs along what's already in order:
+    /// positions are already name order but for the entries added since the last rebuild (the cache at startup:
+    /// 2.7M with ~1,500 out of place, ~19 ms; the unstable sort it replaced took ~400 ms, and as long on random order).
     pub fn live_name_order(&self) -> Vec<u32> {
         let mut v: Vec<u32> = (0..self.recs.len() as u32).into_par_iter().filter(|&i| self.is_live(i as usize)).collect();
-        v.par_sort_unstable_by(|&a, &b| name_cmp(self.lower(a as usize), self.lower(b as usize)));
+        v.par_sort_by(|&a, &b| name_cmp(self.lower(a as usize), self.lower(b as usize)));
         v
     }
 
