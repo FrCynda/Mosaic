@@ -936,6 +936,21 @@ fn word_pattern(token: &str) -> String {
 /// Parse a `size:` value such as `>100mb`, `<=1gb`, `>=512`, `4kb`, or an
 /// inclusive `A..B` range (one side may be empty: `..1mb`, `1mb..`).
 fn parse_size_filter(value: &str) -> Option<SizeFilter> {
+    // Everything's size words, with its bounds
+    const K: u64 = 1024;
+    let (min, max) = match value.to_ascii_lowercase().as_str() {
+        "empty" => (0, Some(0)),
+        "tiny" => (1, Some(10 * K)),
+        "small" => (10 * K + 1, Some(100 * K)),
+        "medium" => (100 * K + 1, Some(K * K)),
+        "large" => (K * K + 1, Some(16 * K * K)),
+        "huge" => (16 * K * K + 1, Some(128 * K * K)),
+        "gigantic" => (128 * K * K + 1, None),
+        _ => (0, None),
+    };
+    if min > 0 || max.is_some() {
+        return Some(SizeFilter { min: Some(min), max });
+    }
     // Inclusive range, mirroring the date filter: each side optional, reversed
     // endpoints tolerated. A non-empty but unparseable side returns None (→ a
     // never-match filter upstream).
@@ -1612,6 +1627,17 @@ mod tests {
         assert!(!hits(&matcher("!exe:"), "setup.exe", false, None));
         assert!(hits(&matcher("!exe:"), "readme.md", false, None));
         assert!(hits(&matcher("audio:x"), "audio:x", false, None)); // with a value, not the macro
+    }
+
+    #[test]
+    fn size_words_use_everythings_bounds() {
+        let at = |q: &str, n: u64| hits(&matcher(q), "f.bin", false, Some(n));
+        assert!(at("size:empty", 0) && !at("size:empty", 1));
+        assert!(at("size:tiny", 10 * 1024) && !at("size:tiny", 0) && !at("size:tiny", 10 * 1024 + 1));
+        assert!(at("size:Medium", 1 << 20) && !at("size:medium", 100 * 1024));
+        assert!(at("size:huge", 100 << 20) && !at("size:huge", 200 << 20));
+        assert!(at("size:gigantic", 1 << 40) && !at("size:gigantic", 128 << 20));
+        assert!(!at("size:enormous", 5)); // not a word: a bad size, matches nothing
     }
 
     #[test]

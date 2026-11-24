@@ -65,4 +65,13 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
 - **Verified:** unit test; real service reinstalled, before -> after: `dm:past3days` 0 -> 62,279, `dm:pastweek`
   0 -> 169,678 (vs `thisweek`, since Monday, 28,785), `dm:last2weeks` 0 -> 385,645, `dm:pasthour` 0 -> 3,200,
   `dm:<past3days` 0 -> 2,623,407 (with `past3days`, every dated entry), `dm:pastfortnight` 0 -> 0.
+- **Commit:** 317fda3
+
+### 6. Size words: `size:empty` `tiny` `small` `medium` `large` `huge` `gigantic`
+- **What:** Everything's size keywords with its bounds (0; up to 10 KB; 10-100 KB; 100 KB-1 MB; 1-16 MB; 16-128 MB;
+  over 128 MB), case-insensitive. Anything else still goes through the number parser (a bad word matches nothing).
+- **Verified:** unit test; real service reinstalled, before -> after, each against the same span spelled out:
+  `size:empty` 0 -> 26,498 (= `size:0`), `size:tiny` 0 -> 1,551,665 (= `size:1..10kb`), `size:gigantic` 0 -> 495
+  (= `size:>128mb`), `size:huge` 0 -> 4,016 (`16mb..128mb` is 4,039: the 23 files of exactly 16 MB are `large`, as
+  in Everything), `size:enormous` 0 -> 0.
 - **Commit:** (this one)
