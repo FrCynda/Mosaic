@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use rayon::prelude::*;
 
 use crate::application::index::{name_cmp, Hit, NameKey, SearchIndex, SearchResult};
-use crate::application::search::{extract_distinct, Matcher, SearchOptions, SortKey};
+use crate::application::search::{extract_count, extract_distinct, Matcher, SearchOptions, SortKey};
 
 /// All indexed volumes.
 #[derive(Default)]
@@ -96,8 +96,22 @@ impl Catalog {
         }).collect())
     }
 
-    /// Search every volume and return one merged, ranked, truncated result set.
+    /// Search every volume and return one merged, ranked, truncated result set. A `count:N` in the query keeps only
+    /// the first N: pages past it come back empty, and the total says N.
     pub fn search(&self, opts: &SearchOptions) -> SearchResult {
+        if !opts.query.to_ascii_lowercase().contains("count:") {
+            return self.search_ranked(opts);
+        }
+        let (query, count) = extract_count(&opts.query);
+        let limit = count.map_or(opts.limit, |n| opts.limit.min(n.saturating_sub(opts.offset)));
+        let mut result = self.search_ranked(&SearchOptions { query, limit, ..opts.clone() });
+        if let Some(n) = count {
+            result.total = result.total.min(n);
+        }
+        result
+    }
+
+    fn search_ranked(&self, opts: &SearchOptions) -> SearchResult {
         let start = Instant::now();
         // `distinct:`/`unique:` aggregates over the whole ranked result, not a per-entry test, so
         // it's pulled out of the query before compiling and applied after ranking below.
@@ -398,6 +412,14 @@ mod tests {
         let (rest, field) = extract_distinct("report distinct:bogus");
         assert_eq!(rest, "report");
         assert!(field.is_none());
+    }
+
+    #[test]
+    fn extract_count_pulls_the_number_and_drops_a_bad_one() {
+        assert_eq!(extract_count("ext:pdf count:10 report"), ("ext:pdf report".into(), Some(10)));
+        assert_eq!(extract_count("COUNT:5 x count:7"), ("x".into(), Some(7)));
+        assert_eq!(extract_count("x count:lots"), ("x".into(), None));
+        assert_eq!(extract_count("discount:x"), ("discount:x".into(), None));
     }
 
     #[test]

@@ -214,6 +214,7 @@ Space means **AND**. Everything below can be combined, grouped and negated.
 | `parent:` `child:` `sibling:` `ancestor:` `descendant:` | `child:"C:\Users\you\Desktop"` · `descendant:D:\photos ext:raw` |
 | `empty:` `exists:` | `folder: empty:` |
 | `distinct:` `unique:` | `distinct:name` · `unique:size` |
+| `count:` | `ext:mp4 count:20` (only the first 20) |
 | `md5:` `sha1:` `sha256:` `crc32:` | `sha256:9f86d081…` |
 | `dupe:` | `dupe: ext:mp4` (files with an identical twin) |
 | `camera-model:` `artist:` `iso-speed:` `width:` `height:` | `width:>=3840` · `camera-model:x100` |

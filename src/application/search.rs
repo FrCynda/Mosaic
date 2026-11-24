@@ -401,6 +401,20 @@ pub fn extract_distinct(query: &str) -> (String, Option<String>) {
     (rest.join(" "), field)
 }
 
+/// Pull a `count:N` (Everything's cap on how many results a query shows) out of `query`. Like `distinct:`, it
+/// isn't a per-entry test; the caller applies it to the ranked result. The last one wins; a bad number is dropped.
+pub fn extract_count(query: &str) -> (String, Option<usize>) {
+    let mut count = None;
+    let mut rest = Vec::new();
+    for word in query.split_whitespace() {
+        match strip_prefix_ci(word, "count:") {
+            Some(v) => count = v.parse().ok().or(count),
+            None => rest.push(word),
+        }
+    }
+    (rest.join(" "), count)
+}
+
 /// Split a query into words, quoted phrases, and the `|`/`!`/`(`/`)` operators.
 /// `|` and `"` cannot appear in NTFS file names, so they are always operators;
 /// `!` is the NOT operator only at the start of a term (so names like

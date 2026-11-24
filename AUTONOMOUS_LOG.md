@@ -24,3 +24,13 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
 - **Commit:** 6c610ff
 - **Verified:** unit test (matches, negation `!exe:`, `audio:x` stays text); real service reinstalled and queried
   over the pipe: `audio:` = 6472 hits, same as the spelled-out `ext:mp3;wav;…`; `zip: !exe:` 16820; `pic: size:>10mb` 164.
+
+### 2. `count:N` caps a query's results
+- **What:** Everything's `count:`. A thin wrapper around `Catalog::search` pulls it out, cuts the page to the first N
+  and the total to N, so every internal path (the cached view, folder listings, several drives) gets it alike. A bad
+  number (`count:abc`) is dropped, the rest of the query still runs.
+- **Idle check first:** the GUI, the service and the Save-dialog watcher used 0 s of CPU over 30 s idle; nothing to do there.
+- **Found on the way:** my first version capped the total inside the function and missed its early returns (page 2
+  said 6472); moved to the wrapper. Also found `distinct:bogus` matches nothing instead of being dropped: next round.
+- **Verified:** unit test; real service reinstalled, `audio: count:10` -> total 10, 10 hits; offset 5 -> 5 hits;
+  offset 20 -> 0; with `distinct:ext` -> 7; `count:abc` -> all 6472; `count:0` -> 0.
