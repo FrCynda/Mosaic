@@ -124,6 +124,8 @@ enum TextKind {
     Plain(memchr::memmem::Finder<'static>),
     /// A name ending in this (`*.jpg`), pre-cased like `Plain`: a regex for it walks every name from the start.
     Suffix(String),
+    /// A name starting with this (`win*`), pre-cased like `Plain`.
+    Prefix(String),
     /// Compiled wildcard / whole-word / regex pattern. `on_lower` matches the
     /// pre-folded lowercase haystack (wildcard/whole-word built from lowercased
     /// literals, so case folding is identical to `Plain`); otherwise it matches
@@ -373,6 +375,7 @@ impl Matcher {
                 match kind {
                     TextKind::Plain(finder) => finder.find(if self.match_case { orig } else { lower }.as_bytes()).is_some(),
                     TextKind::Suffix(s) => if self.match_case { orig } else { lower }.ends_with(s.as_str()),
+                    TextKind::Prefix(s) => if self.match_case { orig } else { lower }.starts_with(s.as_str()),
                     TextKind::Re { re, on_lower } => {
                         re.is_match(if *on_lower { lower } else { orig })
                     }
@@ -795,8 +798,15 @@ fn text_pred(text: &str, target: TextTarget, opts: &SearchOptions) -> Option<Pre
         if opts.diacritics {
             src = strip_diacritics(&src);
         }
-        if let Some(rest) = src.strip_prefix('*').filter(|r| has_glob && matches!(target, TextTarget::Name) && !r.is_empty() && !r.contains(['*', '?'])) {
-            return Some(Pred::Text { target, kind: TextKind::Suffix(rest.to_string()) });
+        // stars only at the ends of a name glob (`*.jpg`, `win*`, `*win*`): a string test, no regex
+        let core = src.trim_matches('*');
+        if has_glob && matches!(target, TextTarget::Name) && !core.is_empty() && !core.contains(['*', '?']) {
+            let kind = match (src.starts_with('*'), src.ends_with('*')) {
+                (true, false) => TextKind::Suffix(core.to_string()),
+                (false, true) => TextKind::Prefix(core.to_string()),
+                _ => plain(core.to_string()),
+            };
+            return Some(Pred::Text { target, kind });
         }
         let pattern = if has_glob {
             let p = glob_pattern(&src, glob_anchored(&src, target));
@@ -1651,6 +1661,12 @@ mod tests {
         assert!(!hits(&m, "a.jpg.txt", false, None) && !hits(&m, "a.jpeg", false, None));
         assert!(hits(&matcher("*"), "anything", false, None)); // a lone star is still the regex
         assert!(hits(&matcher("*.j?g"), "a.jpg", false, None));
+        let m = matcher("Win*");
+        assert!(matches!(&m.root, Some(Expr::Pred(Pred::Text { kind: TextKind::Prefix(_), .. }))));
+        assert!(hits(&m, "windows", false, None) && hits(&m, "WIN", false, None) && !hits(&m, "darwin", false, None));
+        let m = matcher("**win*");
+        assert!(matches!(&m.root, Some(Expr::Pred(Pred::Text { kind: TextKind::Plain(_), .. }))));
+        assert!(hits(&m, "darwin.txt", false, None) && !hits(&m, "wi-n", false, None));
         // a star at either end of a regex name glob is dropped, the anchoring it leaves still holds
         assert!(!hits(&matcher("*.j?g"), "a.jpg.txt", false, None) && !hits(&matcher("*.j?g"), "a.jpeg", false, None));
         assert!(hits(&matcher("re?ort*"), "report.pdf", false, None) && !hits(&matcher("re?ort*"), "my report.pdf", false, None));

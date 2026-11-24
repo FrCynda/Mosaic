@@ -113,7 +113,7 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
   would cost tens of MB of memory, so not without asking.
 
 ### 10. Name wildcards that still need a regex drop a `*` at either end (`*.j?g` ~48 -> ~29 ms)
-- **What:** a name has no `\`, so a leading `^[^\]*` or trailing `[^\]*$` in a name glob's regex constrains
+- **What:** a name has no `\`, so a leading `^[^\\]*` or trailing `[^\\]*$` in a name glob's regex constrains
   nothing; without them the regex engine searches for the literal part instead of trying every start.
   `*.j?g` -> `\.j.g$`, `re?ort*` -> `^re.ort`. Path globs are untouched.
 - **Numbers (service, ms, before 2 runs -> after 2 runs x2 passes):** `*.j?g` 88.2/48.4 -> 34.5/27.7, 46.1/29.9;
@@ -122,4 +122,15 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
   1,569 / 4,115 / 18,725 / 4,805). Leading-star patterns gain ~40%, the rest 10-20% (near noise).
 - **Verified:** unit test (anchoring kept: `*.j?g` rejects `a.jpg.txt`, `re?ort*` rejects `my report.pdf`,
   `a*b` rejects `a-b-c`); 184 tests; service reinstalled and timed.
+- **Commit:** 1411c3c
+
+### 11. `win*` and `*win*` are string tests too (~27 -> ~10 ms, ~31 -> ~14 ms)
+- **What:** round 8's suffix check, extended: a name glob whose only stars are at its ends is a `starts_with`
+  (`win*`), an `ends_with` (`*.jpg`) or the plain substring finder (`*win*`, the same as typing `win`). Same
+  pre-folded name, so case and diacritics are as before. Anything with `?` or an inner `*` keeps the regex.
+- **Numbers (service, ms, 2 runs; after measured twice):** `win*` 55.3/27.3 -> 9.6/10.6, 12.3/11.4; `*win*`
+  32.0/31.5 -> 14.2/14.6, 14.9/14.5; `report*` 23.9/29.1 -> 9.1/9.7, 9.7/11.2; `*report*` 30.7/29.5 -> 14.8/15.0,
+  14.0/15.5; control `win` 15.0/14.3 -> 16.0/14.8. Totals identical (18,725 / 158,784 / 1,569 / 3,985).
+- **Verified:** unit test (`Win*` is a prefix and case-insensitive, rejects `darwin`; `**win*` is the plain
+  finder); 184 tests; service reinstalled and timed.
 - **Commit:** (this one)
