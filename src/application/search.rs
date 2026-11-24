@@ -634,6 +634,20 @@ fn parse_word(
     {
         return Ok(Some(Pred::Folder));
     }
+    // Everything's type macros (`audio:`, `pic:`, `zip:` …) and the type filters' own names: the filters' extensions
+    let cat = match word.to_ascii_lowercase().as_str() {
+        "audio:" | "music:" => "audio",
+        "video:" | "videos:" => "video",
+        "pic:" | "image:" | "images:" => "images",
+        "doc:" | "docs:" | "document:" | "documents:" => "documents",
+        "zip:" | "archive:" | "archives:" => "archives",
+        "exe:" | "executable:" | "executables:" => "executables",
+        "code:" => "code",
+        _ => "",
+    };
+    if let Some((_, exts, _)) = crate::CATS.iter().find(|c| c.0 == cat) {
+        return Ok(Some(Pred::Ext(exts.split(' ').map(String::from).collect())));
+    }
     if let Some(v) = strip_prefix_ci(word, "ext:") {
         // Fold with Unicode `to_lowercase` to match the index's `name_lower`
         // (the haystack is folded the same way); `to_ascii_lowercase` would miss
@@ -1555,6 +1569,18 @@ mod tests {
         // `ext:` must Unicode-lowercase to match the index's `name_lower`.
         assert!(hits(&matcher("ext:CAFÉ"), "x.CAFÉ", false, None));
         assert!(hits(&matcher("ext:café"), "x.CAFÉ", false, None));
+    }
+
+    #[test]
+    fn type_macros_match_their_filters_extensions() {
+        assert!(hits(&matcher("audio:"), "song.FLAC", false, None));
+        assert!(!hits(&matcher("audio:"), "song.txt", false, None));
+        assert!(hits(&matcher("pic:"), "a.png", false, None));
+        assert!(hits(&matcher("zip: backup"), "backup.7z", false, None));
+        assert!(!hits(&matcher("zip: backup"), "notes.7z", false, None));
+        assert!(!hits(&matcher("!exe:"), "setup.exe", false, None));
+        assert!(hits(&matcher("!exe:"), "readme.md", false, None));
+        assert!(hits(&matcher("audio:x"), "audio:x", false, None)); // with a value, not the macro
     }
 
     #[test]

@@ -205,6 +205,7 @@ Space means **AND**. Everything below can be combined, grouped and negated.
 | Function | Examples |
 |---|---|
 | `ext:` | `ext:pdf` · `ext:jpg;png;gif` |
+| `audio:` `video:` `pic:` `doc:` `zip:` `exe:` `code:` | `zip: backup` · `pic: size:>10mb` (the type filters' extensions) |
 | `size:` | `size:>100mb` · `size:<=4kb` · `size:1mb..1gb` |
 | `dm:` `dc:` `da:` <sub>modified · created · accessed</sub> | `dm:today` · `dm:lastweek` · `dc:2026-01` · `dm:2026-01-01..2026-06-30` · `da:>=2025` |
 | `file:` `folder:` | `folder: node_modules` |

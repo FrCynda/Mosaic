@@ -1,0 +1,25 @@
+# Autonomous improvement log
+
+Branch `autonomous`, started from `audit-fixes` on 2026-11-24. Rules: one change per commit, build + tests pass,
+verified in the real app/service where it applies. Nothing pushed, tagged or released.
+
+## Waiting on user
+- (none yet)
+
+## Ideas needing approval
+- The in-app help (`native_help.rs`) doesn't list the new `audio:`/`pic:`/… shortcuts; adding them changes help text
+  in 75 languages.
+- `Canvas::banded` (`native_gfx.rs:223`) is unused since the History work: delete it, or is it about to be used?
+
+## Rounds
+
+### 1. Type shortcuts: `audio:` `video:` `pic:` `doc:` `zip:` `exe:` `code:`
+- **What:** Everything's type macros, typed in the query, expand to the same extensions as the type filter buttons
+  (`CATS` in `main.rs`, so the two can't drift). Also `image:`, `music:`, `archive:` and the filters' own names.
+  In the engine (`application/search.rs`), so the GUI, `--cli` and the service all have them.
+- **Why:** on the gaps list; the filters existed only as buttons.
+- **Skipped first:** clippy's automatic fixes (style only) broke the build and rolled back; hand-fixing 50 style
+  warnings across the codebase wasn't worth the churn. The unwraps outside tests were all reviewed: none can fail
+  (lock unwraps under `panic = abort`, constant regexes, never-empty stacks).
+- **Verified:** unit test (matches, negation `!exe:`, `audio:x` stays text); real service reinstalled and queried
+  over the pipe: `audio:` = 6472 hits, same as the spelled-out `ext:mp3;wav;…`; `zip: !exe:` 16820; `pic: size:>10mb` 164.
