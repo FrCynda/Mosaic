@@ -116,7 +116,7 @@ pub fn ifilter_text(path: &str) -> Option<String> {
         // because LoadIFilterEx does a CoCreateInstance internally, and callers of this function (the
         // out-of-process `--extract` worker, most notably) may never have touched COM otherwise
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let wpath: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let wpath = crate::wz(path);
         let mut punk: *mut std::ffi::c_void = std::ptr::null_mut();
         LoadIFilterEx(PCWSTR(wpath.as_ptr()), CLSCTX_INPROC_SERVER.0, &IFilter::IID, &mut punk).ok()?;
         if punk.is_null() {
@@ -229,7 +229,7 @@ pub fn confine_worker() {
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::System::JobObjects::*;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    let wz = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    use crate::wz;
     // SAFETY: Win32 calls on our own process, its token and a job created here; buffers are sized by the API.
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());

@@ -699,9 +699,7 @@ fn placement(s: &str) -> Option<WINDOWPLACEMENT> {
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
-fn wz(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+use crate::wz;
 fn lc(c: u16) -> u16 {
     if c < 128 {
         (c as u8).to_ascii_lowercase() as u16

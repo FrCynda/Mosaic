@@ -21,9 +21,7 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, SW_SHOW};
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(once(0)).collect()
-}
+use crate::wz as wide;
 
 thread_local!(static HELPER: std::cell::RefCell<Option<std::process::Child>> = const { std::cell::RefCell::new(None) });
 

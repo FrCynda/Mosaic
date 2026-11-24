@@ -66,9 +66,7 @@ impl Drop for Key {
         unsafe { RegCloseKey(self.0) };
     }
 }
-fn wz(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
-}
+use crate::wz;
 impl Key {
     fn open(root: HKEY, sub: &str, write: bool) -> Option<Key> {
         let mut k = null_mut();

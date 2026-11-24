@@ -4,7 +4,6 @@
 //! one framed request/response per [`PipeConnection`].
 
 use std::io::{self, Read, Write};
-use std::iter::once;
 use std::ptr;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,9 +37,7 @@ const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_PIPE_CONNECTED: u32 = 535;
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(once(0)).collect()
-}
+use crate::wz as wide;
 
 fn last_error() -> io::Error {
     io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)

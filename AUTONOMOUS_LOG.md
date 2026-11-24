@@ -74,4 +74,16 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
   `size:empty` 0 -> 26,498 (= `size:0`), `size:tiny` 0 -> 1,551,665 (= `size:1..10kb`), `size:gigantic` 0 -> 495
   (= `size:>128mb`), `size:huge` 0 -> 4,016 (`16mb..128mb` is 4,039: the 23 files of exactly 16 MB are `large`, as
   in Everything), `size:enormous` 0 -> 0.
+- **Commit:** 136c79e
+
+### 7. One null-terminated UTF-16 helper (`crate::wz`) instead of five copies plus inline ones
+- **What:** `wide`/`wz` was defined separately in `native.rs`, `shell.rs`, `shellbags.rs`, `elevation.rs` and
+  `service/pipe.rs`, and spelled out inline 9 more times (closures in `extract.rs`/`update.rs`, `direct.rs`,
+  `icons.rs`, `security.rs`). Now one `pub fn wz` in `main.rs`; the old names are `use crate::wz as wide`.
+  Same output byte for byte. 11 files, -9 lines; 4 `use std::iter::once` imports gone.
+- **Not touched:** clippy's remaining suggestions are style only (`is_multiple_of`, collapsible ifs, `return`s);
+  left as they are to avoid churn in `native.rs`.
+- **Verified:** build (only the old `banded` warning), 183 tests; `--cli --status` and a `--cli` query through the
+  pipe client; service reinstalled (its pipe DACL string goes through `wz` now) and queried as a real standard user
+  via `runas /trustlevel:0x20000`: answered.
 - **Commit:** (this one)

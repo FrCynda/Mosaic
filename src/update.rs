@@ -217,7 +217,7 @@ pub fn install(i: &Info) {
             let _ = std::fs::remove_file(&exe);
             return set(Progress::Failed("download".into()));
         }
-        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        use crate::wz as wide;
         let r = unsafe {
             windows_sys::Win32::UI::Shell::ShellExecuteW(
                 std::ptr::null_mut(),

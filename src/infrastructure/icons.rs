@@ -3,7 +3,6 @@
 //! failure returns `None` and the UI falls back to a glyph.
 
 use std::ffi::c_void;
-use std::iter::once;
 use std::mem::{size_of, zeroed};
 use std::ptr;
 
@@ -33,7 +32,7 @@ pub fn jumbo_png(ext: Option<&str>, is_dir: bool) -> Option<Vec<u8>> {
     const ILD_TRANSPARENT: u32 = 1;
     const IID_IIMAGELIST: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x46eb5926_582e_4017_9fdf_e8998daa0950);
     let name = if is_dir { "folder".to_string() } else { format!("x.{}", ext.unwrap_or("dat")) };
-    let wide: Vec<u16> = name.encode_utf16().chain(once(0)).collect();
+    let wide = crate::wz(&name);
     let attrs = if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
     unsafe {
         let mut info: SHFILEINFOW = zeroed();
@@ -65,7 +64,7 @@ pub fn type_name(ext: Option<&str>, is_dir: bool) -> Option<String> {
     } else {
         format!("x.{}", ext.unwrap_or("dat"))
     };
-    let wide: Vec<u16> = name.encode_utf16().chain(once(0)).collect();
+    let wide = crate::wz(&name);
     let attrs = if is_dir {
         FILE_ATTRIBUTE_DIRECTORY
     } else {

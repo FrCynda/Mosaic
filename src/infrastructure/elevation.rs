@@ -3,7 +3,6 @@
 //! relaunch this exe elevated via the UAC `runas` verb to run a one-shot
 //! `--svc-*` command, then wait for its result.
 
-use std::iter::once;
 use std::mem::size_of;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
@@ -14,9 +13,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SW_HIDE};
 /// `GetLastError` value when the user declines the UAC prompt.
 const ERROR_CANCELLED: u32 = 1223;
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(once(0)).collect()
-}
+use crate::wz as wide;
 
 /// Relaunch this exe elevated to run `arg` (a `--svc-*` one-shot command), wait
 /// for it, and map its exit code to a result. The relaunched process never

@@ -29,6 +29,11 @@ use serde::Deserialize;
 
 use application::search::SortKey;
 
+/// `s` as a null-terminated UTF-16 string, for Windows calls.
+pub fn wz(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
 /// A file replaced whole or not at all: written beside it, then swapped in (a crash mid-write can't leave it half-empty).
 pub fn write_safe(p: impl AsRef<std::path::Path>, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     let p = p.as_ref();

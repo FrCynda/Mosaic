@@ -52,7 +52,7 @@ fn indexed(l: u8) -> bool {
             return v;
         }
     }
-    let root: Vec<u16> = format!("{}:\\", l as char).encode_utf16().chain([0]).collect();
+    let root: Vec<u16> = crate::wz(&format!("{}:\\", l as char));
     let mut fs = [0u16; 32];
     let v = unsafe {
         matches!(GetDriveTypeW(root.as_ptr()), 2 | 3) // removable, fixed: not network (4), CD (5) or RAM disk
@@ -182,7 +182,7 @@ fn drives(keep: impl Fn(u32) -> bool) -> Vec<Hit> {
         .filter(|i| mask & (1 << i) != 0)
         .filter_map(|i| {
             let root = format!("{}:\\", (b'A' + i) as char);
-            let w: Vec<u16> = root.encode_utf16().chain([0]).collect();
+            let w = crate::wz(&root);
             let ty = unsafe { GetDriveTypeW(w.as_ptr()) };
             if !keep(ty) {
                 return None;
@@ -229,7 +229,7 @@ fn distros() -> Vec<String> {
 fn wnet(server: Option<&str>) -> Vec<String> {
     use windows_sys::Win32::NetworkManagement::WNet::*;
     let mut out = Vec::new();
-    let mut name: Vec<u16> = server.unwrap_or_default().encode_utf16().chain([0]).collect();
+    let mut name: Vec<u16> = crate::wz(server.unwrap_or_default());
     let scopes: &[u32] = if server.is_some() { &[RESOURCE_GLOBALNET] } else { &[RESOURCE_CONNECTED, RESOURCE_REMEMBERED] };
     for &scope in scopes {
         unsafe { wnet_enum(scope, server.map(|_| name.as_mut_ptr()), &mut out) };
