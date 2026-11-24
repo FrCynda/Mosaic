@@ -32,5 +32,13 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
 - **Idle check first:** the GUI, the service and the Save-dialog watcher used 0 s of CPU over 30 s idle; nothing to do there.
 - **Found on the way:** my first version capped the total inside the function and missed its early returns (page 2
   said 6472); moved to the wrapper. Also found `distinct:bogus` matches nothing instead of being dropped: next round.
+- **Commit:** 2195c8e
 - **Verified:** unit test; real service reinstalled, `audio: count:10` -> total 10, 10 hits; offset 5 -> 5 hits;
   offset 20 -> 0; with `distinct:ext` -> 7; `count:abc` -> all 6472; `count:0` -> 0.
+
+### 3. `distinct:`/`unique:` with no field or an unknown one no longer empties the results
+- **What:** the operator was dropped from the query only when its field was valid; otherwise the whole word stayed
+  in and was searched as text, which no name contains. So typing `unique:` (before the field) blanked the list.
+- **Verified:** real service reinstalled: `audio: distinct:bogus` and `audio: unique:` -> 6472 (all audio, as the
+  operator's own comment and test promised); `audio: distinct:ext` still 7. The "before" of 0 is from reading the
+  code (the uncleaned query), not measured.

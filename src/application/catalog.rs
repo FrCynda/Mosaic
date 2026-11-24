@@ -117,7 +117,9 @@ impl Catalog {
         // it's pulled out of the query before compiling and applied after ranking below.
         let (query, distinct) = extract_distinct(&opts.query);
         let opts_owned;
-        let opts = if distinct.is_some() {
+        // an unknown field (`distinct:bogus`) is dropped too: searching for it as text would match nothing
+        let lower = opts.query.to_ascii_lowercase();
+        let opts = if lower.contains("distinct:") || lower.contains("unique:") {
             opts_owned = SearchOptions { query, ..opts.clone() };
             &opts_owned
         } else {
