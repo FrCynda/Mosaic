@@ -281,7 +281,7 @@ pub fn metadata_progress() -> Option<(usize, usize, Option<Duration>)> {
 static HOME: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 fn home_query() -> String {
     static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    // Asking the shell costs a PowerShell start (about a second), so the last answer lives on disk and in memory
+    // Asking the shell takes ~50 ms (more with pinned network folders), so the last answer lives on disk and in memory
     // and is returned at once; once over a minute old, a background thread refreshes it for the next visit.
     // ponytail: a Quick access change shows one visit late.
     let file = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Mosaic").join("home.txt");
@@ -300,11 +300,8 @@ fn home_query() -> String {
 }
 
 fn home_refresh() -> String {
-    use std::os::windows::process::CommandExt;
-    let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (New-Object -ComObject Shell.Application).Namespace('shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}').Items() | % { $_.Path }";
-    let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", script]).creation_flags(0x0800_0000).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     // drive roots (`G:\`) are not index entries, so they can't be listed
-    let mut parts: Vec<String> = out.lines().map(str::trim).filter(|p| p.len() > 3 && p.as_bytes()[1] == b':').map(|p| format!("parent:\"{p}\\x\"")).collect();
+    let mut parts: Vec<String> = native::quick_access_paths().iter().map(|p| p.trim()).filter(|p| p.len() > 3 && p.as_bytes()[1] == b':').map(|p| format!("parent:\"{p}\\x\"")).collect();
     if parts.is_empty() {
         parts.push(format!("child:\"{}\"", std::env::var("USERPROFILE").unwrap_or_default()));
     } else {

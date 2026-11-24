@@ -6,6 +6,7 @@
 mod gfx;
 #[path = "native_side.rs"]
 mod side;
+pub(crate) use side::quick_access_paths;
 #[path = "native_preview.rs"]
 mod preview;
 #[path = "native_themes.rs"]

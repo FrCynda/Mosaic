@@ -194,6 +194,11 @@ unsafe fn item_name(it: &windows::Win32::UI::Shell::IShellItem, how: windows::Wi
 /// Explorer's Quick access entries that are folders pinned there (not its frequent ones), with their paths, in its
 /// order. COM must be up on this thread.
 unsafe fn qa_pinned() -> Vec<(windows::Win32::UI::Shell::IShellItem, String)> {
+    qa_items(true)
+}
+
+/// Everything in Quick access that has a path (pinned, frequent and recent, or `pinned_only`), in its order.
+unsafe fn qa_items(pinned_only: bool) -> Vec<(windows::Win32::UI::Shell::IShellItem, String)> {
     use windows::core::{w, Interface};
     use windows::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
     use windows::Win32::UI::Shell::{BHID_EnumItems, IEnumShellItems, IShellItem, IShellItem2, SHCreateItemFromParsingName, SIGDN_FILESYSPATH};
@@ -204,13 +209,22 @@ unsafe fn qa_pinned() -> Vec<(windows::Win32::UI::Shell::IShellItem, String)> {
     loop {
         let mut one = [None];
         let Some(it) = items.Next(&mut one, None).ok().and(one[0].take()) else { break };
-        let pin = it.cast::<IShellItem2>().and_then(|i2| i2.GetBool(&pinned)).is_ok_and(|b| b.as_bool());
+        let pin = !pinned_only || it.cast::<IShellItem2>().and_then(|i2| i2.GetBool(&pinned)).is_ok_and(|b| b.as_bool());
         // real folders only (not a library or the Recycle Bin)
         if let (true, Some(path)) = (pin, item_name(&it, SIGDN_FILESYSPATH)) {
             out.push((it, path));
         }
     }
     out
+}
+
+/// The paths in Quick access, for Home: asked of the shell directly (a PowerShell run for it took about a second).
+pub(crate) fn quick_access_paths() -> Vec<String> {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        qa_items(false).into_iter().map(|(_, path)| path).collect()
+    }
 }
 
 /// The folders pinned to Explorer's Quick access (its name, path): the sidebar's pins.
