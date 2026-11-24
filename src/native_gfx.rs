@@ -161,6 +161,31 @@ pub struct Canvas {
     pub banded: bool,               // drawn a piece at a time ([`Canvas::banded`])
     clip: RECT,                     // the piece being drawn ([`Canvas::shows`])
     mem: Option<Mem>,               // what a banded canvas draws into, `dc_rt` bound to it
+    gdi: bool,                      // no monitor plugged in ([`headless`]): drawn whole into `mem`, then copied out
+}
+
+/// No monitor plugged in (a PC used only over Chrome Remote Desktop): the desktop's adapter has no active monitor.
+/// There a window render target's frames never reach the screen (GDI's do), so canvases draw into a bitmap instead.
+/// Asked once: plugging a monitor in later keeps the bitmap path until the next start, which still draws fine.
+fn headless() -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayDevicesW, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP};
+    static H: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *H.get_or_init(|| unsafe {
+        let new = || DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..std::mem::zeroed() };
+        let (mut i, mut attached) = (0, false);
+        let mut a = new();
+        while EnumDisplayDevicesW(std::ptr::null(), i, &mut a, 0) != 0 {
+            if a.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0 {
+                attached = true;
+                let mut m = new();
+                if EnumDisplayDevicesW(a.DeviceName.as_ptr(), 0, &mut m, 0) != 0 && m.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 {
+                    return false;
+                }
+            }
+            (i, a) = (i + 1, new());
+        }
+        attached // nothing attached at all: no answer, so the usual path
+    })
 }
 
 /// A memory DC with a bitmap of its own, `w`×`h`: a banded canvas's pieces are drawn there, then copied out.
@@ -189,7 +214,7 @@ impl Canvas {
     pub fn new(hwnd: *mut c_void, gfx: &Gfx) -> Canvas {
         let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
         let round = unsafe { gfx.d2.CreateStrokeStyle(&props, None).ok() };
-        Canvas { hwnd, d2: gfx.d2.clone(), rt: None, dc_rt: None, brush: None, accent: None, round, gen: 0, kept: false, banded: false, clip: RECT { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX }, mem: None }
+        Canvas { hwnd, d2: gfx.d2.clone(), rt: None, dc_rt: None, brush: None, accent: None, round, gen: 0, kept: false, banded: false, clip: RECT { left: i32::MIN, top: i32::MIN, right: i32::MAX, bottom: i32::MAX }, mem: None, gdi: headless() }
     }
 
     /// A canvas for a window mostly covered by its child windows (the main window): drawn one piece of what's
@@ -337,13 +362,13 @@ impl Canvas {
     /// Let go of the pixels (the target's buffer, as big as the window, on the CPU): made again at the next draw.
     /// The bitmaps made on it stay good: a software target's draw on any other of the same factory.
     pub fn release(&mut self) {
-        self.kept |= self.rt.is_some() || self.banded && self.dc_rt.is_some();
+        self.kept |= self.rt.is_some() || (self.banded || self.gdi) && self.dc_rt.is_some();
         (self.rt, self.dc_rt, self.brush, self.accent, self.mem) = (None, None, None, None, None);
     }
 
     /// Make (or resize) the render target. False when there is none to draw with.
     pub fn ensure(&mut self) -> bool {
-        if self.banded {
+        if self.banded || self.gdi {
             if self.dc_rt.is_none() {
                 let props = D2D1_RENDER_TARGET_PROPERTIES {
                     r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -399,6 +424,14 @@ impl Canvas {
     }
 
     pub fn begin(&mut self) -> bool {
+        if self.gdi && !self.banded {
+            // the whole window as one piece ([`Self::end`] copies it out)
+            let mut c: RECT = unsafe { std::mem::zeroed() };
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd, &mut c) };
+            c.right = c.right.max(1);
+            c.bottom = c.bottom.max(1);
+            return self.begin_band(&c);
+        }
         if !self.ensure() {
             return false;
         }
@@ -407,6 +440,14 @@ impl Canvas {
     }
 
     pub fn end(&mut self) {
+        if self.gdi && !self.banded {
+            unsafe {
+                let dc = windows_sys::Win32::Graphics::Gdi::GetDC(self.hwnd);
+                self.end_band(dc);
+                windows_sys::Win32::Graphics::Gdi::ReleaseDC(self.hwnd, dc);
+            }
+            return;
+        }
         let Some(rt) = &self.rt else { return };
         if let Err(e) = unsafe { rt.EndDraw(None, None) } {
             if e.code() == D2DERR_RECREATE_TARGET {

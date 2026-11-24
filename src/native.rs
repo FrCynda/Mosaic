@@ -24,6 +24,9 @@ mod icons;
 mod help;
 #[path = "native_update.rs"]
 mod upd;
+#[path = "native_history.rs"]
+mod hist;
+use hist::{did, undo, Undo};
 use tabs::*;
 
 use std::cell::RefCell;
@@ -1126,6 +1129,7 @@ enum Act {
     Refresh,
     SelectAll,
     Undo,
+    History,
     View(i32), // grid tile size, 0: the list
     Sort(&'static str),
     Desc(bool),
@@ -2135,7 +2139,7 @@ fn open_item(p: &str) {
 }
 
 unsafe fn dispatch(msg: &MSG) {
-    if themes::hwnd().or(apps::hwnd()).or(icons::hwnd()).or(help::hwnd()).or(upd::hwnd()).is_some_and(|h| h == msg.hwnd || IsChild(h, msg.hwnd) != 0) {
+    if themes::hwnd().or(apps::hwnd()).or(icons::hwnd()).or(help::hwnd()).or(upd::hwnd()).or(hist::hwnd()).is_some_and(|h| h == msg.hwnd || IsChild(h, msg.hwnd) != 0) {
         // the theme or file windows dialog: the window behind waits, its shortcuts with it
         TranslateMessage(msg);
         DispatchMessageW(msg);
@@ -2272,6 +2276,12 @@ unsafe fn toggle_side() {
 /// A click in the places panel. Real folders are listed here when Browse is on (like a folder in the results);
 /// everything else, and every folder with Browse off, opens in Explorer.
 fn go_place(target: &str, mosaic: bool) {
+    if target == "history:" {
+        return with(|u| u.main).map_or((), hist::open);
+    }
+    if let Some(p) = target.strip_prefix("hist:") {
+        return show_item(p);
+    }
     if let Some(spec) = target.strip_prefix("term:") {
         let dir = with(|u| u.term_dir()).unwrap_or_default();
         return shell::terminal(spec.starts_with("ps"), spec.ends_with("admin"), &dir);
@@ -5265,6 +5275,7 @@ impl Ui {
             // pick a view (1–4 icon sizes, 5 List and 6 Details: the list)
             0x44 if ctrl && !in_search => return Some(Some(Act::Del)),
             0x5A if ctrl && !in_search => return Some(Some(Act::Undo)),
+            0x48 if ctrl => return Some(Some(Act::History)),
             0x31..=0x36 if ctrl && shift => return Some(Some(Act::View(VIEWS[(vk as usize - 0x31).min(4)].1))),
             // tabs: `tab_key` (native_tabs.rs), ahead of this
             0x43 | 0x58 if ctrl && self.sel.count() > 0 && !text_sel => return Some(Some(if vk == 0x43 { Act::Copy } else { Act::Cut })),
@@ -7309,8 +7320,6 @@ thread_local! {
     static LISTED: RefCell<Option<(String, bool, Instant)>> = const { RefCell::new(None) };
     /// Explorer's New > … just picked: the folder, the names in it before (lowercased), until when to look for the new one.
     static NEW_IN: RefCell<Option<(String, HashSet<String>, Instant)>> = const { RefCell::new(None) };
-    /// What Ctrl+Z takes back, newest last.
-    static UNDO: RefCell<Vec<Undo>> = const { RefCell::new(Vec::new()) };
     /// The text field open now (one at a time).
     static FIELD: std::cell::Cell<Fld> = const { std::cell::Cell::new(Fld { e: null_mut(), look: Look::Box, pad: 0, padv: 0, min_w: 0, th: 0, file: false }) };
 }
@@ -7548,59 +7557,14 @@ unsafe fn bad_name_tip(h: HWND) {
     SendMessageW(h, 0x1503, 0, &tip as *const _ as isize); // EM_SHOWBALLOONTIP
 }
 
-/// A file operation done here, as Ctrl+Z reverses it. ponytail: no redo (Ctrl+Y); drag-and-drop moves aren't recorded.
-enum Undo {
-    Renamed(String, String),      // (now, was)
-    Recycled(Vec<String>),        // where they were
-    Made(Vec<String>),            // a new folder: back to the Recycle Bin
-    Copied(Vec<(String, String)>), // a paste's copies (copy, original): back to the Recycle Bin
-    Moved(Vec<(String, String)>), // a paste's moves: (now, was)
-}
-
-fn did(u: Undo) {
-    UNDO.with(|s| {
-        let mut s = s.borrow_mut();
-        s.push(u);
-        if s.len() > 100 {
-            s.remove(0);
-        }
-    });
-}
-
-/// Ctrl+Z: the newest operation reversed, as far as the files still allow (nothing put back over a newer file).
-unsafe fn undo() {
-    use crate::infrastructure::fileops;
-    let gone = |p: &String| !fileops::exact(p).exists();
-    let ok = match UNDO.with(|s| s.borrow_mut().pop()) {
-        None => return with(|u| u.flash(t("status.nothing_undo").into())).unwrap_or(()),
-        Some(Undo::Renamed(now, was)) => {
-            preview::release(std::slice::from_ref(&now));
-            !gone(&now) && (gone(&was) || now.to_lowercase() == was.to_lowercase()) && std::fs::rename(fileops::exact(&now), fileops::exact(&was)).is_ok()
-        }
-        Some(Undo::Recycled(paths)) => fileops::restore(&paths) > 0,
-        Some(Undo::Made(paths)) => {
-            let there: Vec<String> = paths.into_iter().filter(|p| !gone(p)).collect();
-            preview::release(&there);
-            !there.is_empty() && fileops::delete_many(&there, true).is_ok()
-        }
-        Some(Undo::Copied(pairs)) => {
-            // only what is still that copy: a cancelled paste leaves the name free for some other file
-            // (a file's copy keeps its size and date; a folder's gets a new date, so only that it's a folder)
-            let stamp = |p: &str| std::fs::metadata(p).ok().map(|m| if m.is_dir() { (0, None) } else { (m.len() + 1, m.modified().ok()) });
-            let there: Vec<String> = pairs.into_iter().filter(|(c, o)| stamp(c).is_some() && stamp(c) == stamp(o)).map(|p| p.0).collect();
-            preview::release(&there);
-            !there.is_empty() && fileops::delete_many(&there, true).is_ok()
-        }
-        Some(Undo::Moved(pairs)) => {
-            let back: Vec<(String, String)> = pairs.into_iter().filter(|(now, was)| !gone(now) && gone(was)).collect();
-            preview::release(&back.iter().map(|b| b.0.clone()).collect::<Vec<_>>());
-            !back.is_empty() && fileops::move_many(&back).is_ok()
-        }
-    };
-    with(|u| {
-        u.flash(t(if ok { "status.undone" } else { "status.nothing_undo" }).into());
-        u.relist_soon();
-    });
+/// `path` in its folder, selected: in Mosaic when it browses folders, else in Explorer.
+fn show_item(path: &str) {
+    let dir = std::path::Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    LISTED.set(Some((path.to_string(), false, Instant::now() + Duration::from_secs(10))));
+    if with(|u| (u.browse > 0).then(|| u.go_dir(&dir))) != Some(Some(())) {
+        LISTED.set(None);
+        shell::reveal(path);
+    }
 }
 
 /// Ctrl+V into `dir`: what the paste will make, noted for Ctrl+Z (checked again then, as the paste runs on its own
@@ -7751,6 +7715,7 @@ unsafe fn act(a: Act) {
         Act::Refresh => return with(|u| u.run(true)).unwrap_or(()),
         Act::SelectAll => return with(|u| u.select_all()).unwrap_or(()),
         Act::Undo => return undo(),
+        Act::History => return with(|u| u.main).map_or((), hist::open),
         Act::View(size) => return with(|u| u.reshape(size > 0, if size > 0 { size } else { u.size })).unwrap_or(()),
         Act::Sort(_) | Act::Desc(_) => {
             with(|u| {
@@ -8050,6 +8015,9 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
             (t("menu.exit").into(), "Alt+F4".into(), false),
         ],
         1 => vec![
+            (t("menu.undo").into(), "Ctrl+Z".into(), false),
+            (format!("{}…", t("menu.history")), "Ctrl+H".into(), false),
+            sep(),
             (t("menu.copy").into(), "Ctrl+C".into(), false),
             (t("menu.cut").into(), "Ctrl+X".into(), false),
             sep(),
@@ -8109,9 +8077,11 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
         (0, 8) => {
             PostMessageW(main, WM_CLOSE, 0, 0);
         }
-        (1, 0) => act(Act::Copy),
-        (1, 1) => act(Act::Cut),
-        (1, 3) => act(Act::SelectAll),
+        (1, 0) => act(Act::Undo),
+        (1, 1) => hist::open(main),
+        (1, 3) => act(Act::Copy),
+        (1, 4) => act(Act::Cut),
+        (1, 6) => act(Act::SelectAll),
         (2, 0 | 1) => {
             with(|u| u.reshape(k == 1, u.size));
         }
@@ -8708,13 +8678,14 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
         // menu does, and the click goes no further (no beep)
         WM_SETCURSOR if (l & 0xffff) as u16 == HTERROR as u16
             && matches!((l >> 16) as u32 & 0xffff, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
-            && themes::hwnd().or(apps::hwnd()).or(icons::hwnd()).or(help::hwnd()).or(upd::hwnd()).is_some() =>
+            && themes::hwnd().or(apps::hwnd()).or(icons::hwnd()).or(help::hwnd()).or(upd::hwnd()).or(hist::hwnd()).is_some() =>
         {
             themes::dismiss();
             apps::dismiss();
             icons::dismiss();
             help::dismiss();
             upd::dismiss();
+            hist::dismiss();
             return 1;
         }
         WM_SETCURSOR if (l & 0xffff) as u32 == HTCLIENT && with(|u| {
