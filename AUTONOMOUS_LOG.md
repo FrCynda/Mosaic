@@ -53,4 +53,16 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
   `thumbnail_here` still returns valid PNGs (exe icon 8.3 KB, photo 12.5 KB, folder 6.6 KB; exercises
   `GetObjectW`/`DeleteObject`), known folders resolve (6/6, Downloads and Desktop exist). The Media Foundation
   `SetLoop`/`SetMuted` and `D3D11CreateDevice` edits are type-only (same values passed); not exercised live.
+- **Commit:** c6d8238
+
+### 5. Rolling date spans: `dm:past3days`, `dm:last2weeks`, `dm:pastmonth`
+- **What:** Everything's `past`/`last` + optional number + unit (minute, hour, day, week, month, year; plural or
+  not) for `dm:`/`dc:`/`da:`: from that long ago up to now, and with `<`/`>` like any date. `lastweek` alone is still
+  the calendar week. An unknown unit matches nothing, like any other bad date.
+- **Looked at first, nothing to fix:** the .lnk `GetPath` buffer (links store MAX_PATH paths), service request and
+  hit-count caps (already bounded), every settings/session save (all via `write_safe`), tab-handoff temp files
+  (deleted on read), clippy's non-style lints (the one "identical blocks" is a deliberate Explorer-rule list).
+- **Verified:** unit test; real service reinstalled, before -> after: `dm:past3days` 0 -> 62,279, `dm:pastweek`
+  0 -> 169,678 (vs `thisweek`, since Monday, 28,785), `dm:last2weeks` 0 -> 385,645, `dm:pasthour` 0 -> 3,200,
+  `dm:<past3days` 0 -> 2,623,407 (with `past3days`, every dated entry), `dm:pastfortnight` 0 -> 0.
 - **Commit:** (this one)

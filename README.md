@@ -219,7 +219,7 @@ Space means **AND**. Everything below can be combined, grouped and negated.
 | `dupe:` | `dupe: ext:mp4` (files with an identical twin) |
 | `camera-model:` `artist:` `iso-speed:` `width:` `height:` | `width:>=3840` · `camera-model:x100` |
 
-Date words: `today` `yesterday` `thisweek` `lastweek` `thismonth` `lastmonth` `thisyear` `lastyear`, or `YYYY[-MM[-DD]]` with `>` `>=` `<` `<=` `=` and `A..B` ranges.
+Date words: `today` `yesterday` `thisweek` `lastweek` `thismonth` `lastmonth` `thisyear` `lastyear`, rolling spans up to now (`past3days` `last2weeks` `pastmonth`, in minutes, hours, days, weeks, months or years), or `YYYY[-MM[-DD]]` with `>` `>=` `<` `<=` `=` and `A..B` ranges.
 Typing a bare path such as `C:\Users\you\Downloads` lists what's under it.
 Flip the **Content** toggle to search inside files, or **Tags** to match embedded metadata.
 

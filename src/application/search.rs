@@ -1149,6 +1149,23 @@ fn parse_date_span(s: &str) -> Option<(i64, i64)> {
         }
         _ => {}
     }
+    // Everything's rolling spans, up to now: `past3days`, `last2weeks`, `pastmonth` (the number is optional after
+    // `past`; `lastweek` alone stays the calendar week above)
+    if let Some(rest) = s.strip_prefix("past").or_else(|| s.strip_prefix("last")) {
+        let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let n: u32 = if digits == 0 && s.starts_with("past") { 1 } else { rest[..digits].parse().ok()? };
+        let now = Local::now();
+        let from = match rest[digits..].trim_end_matches('s') {
+            "minute" | "min" => now - chrono::Duration::minutes(n.into()),
+            "hour" => now - chrono::Duration::hours(n.into()),
+            "day" => now.checked_sub_days(Days::new(n.into()))?,
+            "week" => now.checked_sub_days(Days::new(u64::from(n) * 7))?,
+            "month" => now.checked_sub_months(Months::new(n))?,
+            "year" => now.checked_sub_months(Months::new(n.checked_mul(12)?))?,
+            _ => return None,
+        };
+        return Some((from.timestamp_millis(), now.timestamp_millis() + 1));
+    }
 
     let parts: Vec<&str> = s.split(['-', '/']).collect();
     match parts.as_slice() {
@@ -1595,6 +1612,23 @@ mod tests {
         assert!(!hits(&matcher("!exe:"), "setup.exe", false, None));
         assert!(hits(&matcher("!exe:"), "readme.md", false, None));
         assert!(hits(&matcher("audio:x"), "audio:x", false, None)); // with a value, not the macro
+    }
+
+    #[test]
+    fn rolling_dates_reach_back_from_now() {
+        let now = Local::now().timestamp_millis();
+        let ago = |h: i64| Some(now - h * 3_600_000);
+        assert!(eval_modified(&matcher("dm:past3days"), ago(70)));
+        assert!(!eval_modified(&matcher("dm:past3days"), ago(74)));
+        assert!(eval_modified(&matcher("dm:last2weeks"), ago(24 * 13)));
+        assert!(!eval_modified(&matcher("dm:last2weeks"), ago(24 * 15)));
+        assert!(eval_modified(&matcher("dm:pasthour"), ago(0)));
+        assert!(!eval_modified(&matcher("dm:pasthour"), ago(2)));
+        assert!(eval_modified(&matcher("dm:past2years"), ago(24 * 700)));
+        assert!(!eval_modified(&matcher("dm:<past3days"), ago(1)));
+        assert!(eval_modified(&matcher("dm:<past3days"), ago(100)));
+        assert!(!eval_modified(&matcher("dm:pastfortnight"), ago(1))); // unknown unit: matches nothing, as other bad dates
+        assert!(!eval_modified(&matcher("dm:last"), ago(1)));
     }
 
     #[test]
