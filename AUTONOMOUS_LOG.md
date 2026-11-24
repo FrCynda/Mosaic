@@ -21,5 +21,6 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
 - **Skipped first:** clippy's automatic fixes (style only) broke the build and rolled back; hand-fixing 50 style
   warnings across the codebase wasn't worth the churn. The unwraps outside tests were all reviewed: none can fail
   (lock unwraps under `panic = abort`, constant regexes, never-empty stacks).
+- **Commit:** 6c610ff
 - **Verified:** unit test (matches, negation `!exe:`, `audio:x` stays text); real service reinstalled and queried
   over the pipe: `audio:` = 6472 hits, same as the spelled-out `ext:mp3;wav;…`; `zip: !exe:` 16820; `pic: size:>10mb` 164.
