@@ -133,4 +133,13 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
   14.0/15.5; control `win` 15.0/14.3 -> 16.0/14.8. Totals identical (18,725 / 158,784 / 1,569 / 3,985).
 - **Verified:** unit test (`Win*` is a prefix and case-insensitive, rejects `darwin`; `**win*` is the plain
   finder); 184 tests; service reinstalled and timed.
+- **Commit:** a59eacb
+
+### 12. The cache's name check (added in the audit fixes) runs in parallel: ~32 -> ~6 ms per service start
+- **What:** `names_fit` checks every entry's name offsets and UTF-8 before a cached index is trusted; it was a
+  plain `iter().all`, now `par_iter().all` (rayon was already used by the index). One word.
+- **Numbers (in-process, copy of the real C: cache, 2.73M entries, 7 runs each, 2 passes):** `names_fit` median
+  32.2 / 31.6 ms -> 6.5 / 5.9 ms; whole `load_from` 184 / 185 ms -> 149 / 153 ms.
+- **Verified:** the bad-cache test (`names_past_the_arena_or_not_utf8_are_caught`) and all 184 tests; service
+  reinstalled: running, `--cli --status` ready with 2,739,780 entries, a query answered.
 - **Commit:** (this one)

@@ -391,7 +391,7 @@ fn new_rec(r: &RawRecord) -> Option<Rec> {
 /// cache that passed its checksum but was written wrong (a bug) is rescanned instead of read past its end.
 pub fn names_fit(recs: &[Rec], names: &[u8]) -> bool {
     let utf8 = |b: &[u8]| std::str::from_utf8(b).is_ok();
-    recs.iter().all(|r| {
+    recs.par_iter().all(|r| {
         let (s, n) = (r.name as usize, r.lower_len());
         names.get(s..s + n).is_some_and(utf8)
             && match r.case_kind() {
