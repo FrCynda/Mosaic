@@ -21,11 +21,14 @@ verified in the real app/service where it applies. Nothing pushed, tagged or rel
 - (none yet)
 
 ## Ideas needing approval
-- The in-app help (`native_help.rs`) doesn't list the new `audio:`/`pic:`/… shortcuts; adding them changes help text
-  in 75 languages.
-- `path:` searches (~130-150 ms) are dominated by building folder paths: a profiler run, or a folder-path table
-  (tens of MB more memory) would be the next steps. See round 9.
-- `Canvas::banded` (`native_gfx.rs:223`) is unused since the History work: delete it, or is it about to be used?
+Decided after the loop (the user left the choice to me):
+- **In-app help for the new shortcuts: not added.** The help is per-switch right-click popups and a date picker;
+  no operator (`ext:`, `size:`, `path:`) is listed in the app, so this would be a new help section, new UI. The
+  README's operator table documents all the new ones.
+- **`Canvas::banded`: removed** (5a922d8), with the banded paint mode it switched on (`bands`, the band loop in
+  `paint_main`): nothing had made a banded canvas since the smoother-tabs commit. The GDI path for PCs with no
+  monitor keeps `begin_band`/`end_band`. The build has no warnings left.
+- **`path:` speed: left as is.** ~150 ms answers fine, and the next step costs tens of MB of memory.
 
 ## Rounds
 
