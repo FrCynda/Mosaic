@@ -1068,6 +1068,14 @@ const LISTS: [(&str, &str, &str); 6] = [
     ("net:", "side.network", "shell:::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}"),
     ("linux:", "side.linux", "shell:::{B2B4A4D1-2754-4140-A2EB-9A76D9D7CDC6}"),
 ];
+/// A file's name without its extension, for View > File name extensions off: `report` for `report.pdf`;
+/// `.gitignore` and `notes.` stay whole.
+fn stem(name: &[u16]) -> &[u16] {
+    match name.iter().rposition(|&c| c == '.' as u16) {
+        Some(p) if p > 0 && p + 1 < name.len() => &name[..p],
+        _ => name,
+    }
+}
 fn list_of(q: &str) -> Option<&'static (&'static str, &'static str, &'static str)> {
     LISTS.iter().find(|l| l.0 == q.trim())
 }
@@ -1221,6 +1229,7 @@ struct Ui {
     smooth: bool, // glide on wheel / scrollbar paging, else jump
     folded: bool, // the status bar's buttons folded away behind its ‹
     folder_color: bool, // folder names in the accent colour (off: plain text, like files)
+    show_ext: bool,     // file names with their extension (off: `report` for `report.pdf`, as Explorer can)
     folder_icons: u8,   // View > Icons…: a tile of a folder of one kind of file shows 0 that kind's folder, 1 what's inside, 2 both
     folder_style: u8,   // … folders drawn 0 as Windows does, 1 as Windows 10 did, 2 so with Windows 11's coloured special folders
     link_arrow: u8,     // … the arrow on a shortcut's tile: an index into `ARROWS`
@@ -1919,6 +1928,7 @@ unsafe fn window(args: Vec<String>) {
             smooth: get("smooth") == "1",
             folded: get("folded") != "0",
             folder_color: get("folder_color") == "1",
+            show_ext: get("show_ext") != "0",
             folder_icons: get("folder_icons").parse().map_or(2, |v: u8| v.min(2)),
             folder_style: {
                 let v = get("folder_style").parse().map_or(0, |v: u8| v.min(2));
@@ -4088,6 +4098,21 @@ impl Ui {
             self.set_sel(s, self.focus, Some(Some(0)));
         }
     }
+    /// Edit > Invert selection: every item not selected, and none of those that were.
+    fn invert_sel(&mut self) {
+        let mut s = Sel::default();
+        let mut at = 0;
+        for &(a, b) in &self.sel.0 {
+            if a > at {
+                s.0.push((at, a - 1));
+            }
+            at = b + 1;
+        }
+        if at < self.matches {
+            s.0.push((at, self.matches - 1));
+        }
+        self.set_sel(s, self.focus, None);
+    }
 
     /// Where item `i`'s name is drawn (as `paint` puts it), which its rename field covers.
     fn name_box(&self, i: usize) -> RECT {
@@ -5699,6 +5724,7 @@ impl Ui {
             ("smooth", (self.smooth as u8).to_string()),
             ("folded", (self.folded as u8).to_string()),
             ("folder_color", (self.folder_color as u8).to_string()),
+            ("show_ext", (self.show_ext as u8).to_string()),
             ("folder_icons", self.folder_icons.to_string()),
             ("folder_style", self.folder_style.to_string()),
             ("link_arrow", self.link_arrow.to_string()),
@@ -6354,15 +6380,16 @@ impl Ui {
                 }
             }
         };
+        let shown = if self.show_ext || row.is_dir { &row.name[..] } else { stem(&row.name) };
         let out: Vec<Text> = if self.grid {
-            let t = g.layout(&row.name, &g.f.label, self.tile() as f32, 2.0 * lh)?;
-            hl(&t, &row.name);
+            let t = g.layout(shown, &g.f.label, self.tile() as f32, 2.0 * lh)?;
+            hl(&t, shown);
             vec![t]
         } else {
             let cols = self.cols(self.cw());
             let width = |k: usize| (cols[k].1 - cols[k].0) as f32;
-            let name = g.layout(&row.name, &g.f.reg, width(0) - self.pf(26.0), lh)?; // beside the 18px icon + 8px gap
-            hl(&name, &row.name);
+            let name = g.layout(shown, &g.f.reg, width(0) - self.pf(26.0), lh)?; // beside the 18px icon + 8px gap
+            hl(&name, shown);
             let dir = g.layout(&row.dir, &g.f.reg, width(1), lh)?;
             hl(&dir, &row.dir);
             let size = g.layout(&row.size_s, &g.f.reg, width(2), lh)?;
@@ -8011,6 +8038,8 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
             (t("menu.cut").into(), "Ctrl+X".into(), false),
             sep(),
             (t("menu.select_all").into(), "Ctrl+A".into(), false),
+            (t("menu.select_none").into(), String::new(), false),
+            (t("menu.invert_sel").into(), String::new(), false),
         ],
         2 => with(|u| {
             vec![
@@ -8028,6 +8057,7 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
                 (format!("{}…", t("icons.title")), String::new(), false),
                 sep(),
                 (t("menu.show_hidden").into(), String::new(), u.args.hidden),
+                (t("menu.show_ext").into(), String::new(), u.show_ext),
                 (t("menu.folder_color").into(), String::new(), u.folder_color),
                 (t("menu.show_system").into(), String::new(), u.args.system),
             ]
@@ -8071,6 +8101,12 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
         (1, 3) => act(Act::Copy),
         (1, 4) => act(Act::Cut),
         (1, 6) => act(Act::SelectAll),
+        (1, 7) => {
+            with(|u| u.set_sel(Sel::default(), u.focus, Some(None)));
+        }
+        (1, 8) => {
+            with(|u| u.invert_sel());
+        }
         (2, 0 | 1) => {
             with(|u| u.reshape(k == 1, u.size));
         }
@@ -8092,7 +8128,7 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
                 u.run(false);
             });
         }
-        (2, 15) => {
+        (2, 16) => {
             with(|u| {
                 u.args.system = !u.args.system;
                 u.save_settings();
@@ -8100,6 +8136,14 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
             });
         }
         (2, 14) => {
+            with(|u| {
+                u.show_ext = !u.show_ext;
+                u.col_gen += 1; // the names laid out again, every pane
+                u.save_settings();
+                u.invalidate_all();
+            });
+        }
+        (2, 15) => {
             with(|u| {
                 u.folder_color = !u.folder_color;
                 u.save_settings();
@@ -8969,6 +9013,16 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stem_drops_only_a_real_extension() {
+        let s = |n: &str| String::from_utf16_lossy(stem(&wz(n)[..n.len()]));
+        assert_eq!(s("report.pdf"), "report");
+        assert_eq!(s("archive.tar.gz"), "archive.tar");
+        assert_eq!(s(".gitignore"), ".gitignore");
+        assert_eq!(s("notes."), "notes.");
+        assert_eq!(s("README"), "README");
+    }
 
     #[test]
     fn folder_views_read_back_as_written() {
