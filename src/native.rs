@@ -1399,6 +1399,16 @@ view! {
 }
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
+// the files cut to the clipboard (here or in Explorer), lowercased: drawn faded until pasted, as Explorer does
+thread_local!(static CUT: RefCell<HashSet<String>> = RefCell::new(HashSet::new()));
+
+/// The clipboard changed: its cut files read again, every list redrawn if they differ.
+fn cut_changed() {
+    let cut: HashSet<String> = shell::clipboard_get().filter(|c| c.1).map(|c| c.0.iter().map(|f| f.to_lowercase()).collect()).unwrap_or_default();
+    if CUT.replace(cut.clone()) != cut {
+        with(|u| u.invalidate_all());
+    }
+}
 
 /// `f` on the pane whose list window is `h` (see `Ui::on_list`).
 fn withp<R>(h: HWND, f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
@@ -1790,6 +1800,8 @@ unsafe fn window(args: Vec<String>) {
         windows_sys::Win32::System::Ole::OleInitialize(null_mut());
         dnd::register(main);
         dnd::register(list);
+        windows_sys::Win32::System::DataExchange::AddClipboardFormatListener(main);
+        cut_changed(); // a cut made in Explorer before this window opened
         let tip = CreateWindowExW(WS_EX_TOPMOST, wz("tooltips_class32").as_ptr(), null(), 0x02 | 0x01, 0, 0, 0, 0, main, null_mut(), inst, null()); // TTS_NOPREFIX | TTS_ALWAYSTIP
         SetWindowTheme(tip, wz("DarkMode_Explorer").as_ptr(), null());
         add_tip(tip, list, true);
@@ -6432,7 +6444,8 @@ impl Ui {
             let texts = self.item_texts(i);
             let Some((is_dir, sys, own, path, tkey, hidden, link)) = self.get(i).map(|r| (r.is_dir, r.sys, r.own, r.path.clone(), r.tkey.clone(), r.hidden, r.link)) else { continue };
             let arrow = link;
-            let fade = if hidden { 0.5 } else { 1.0 };
+            let cut = CUT.with(|c| !c.borrow().is_empty() && c.borrow().contains(&path.to_lowercase()));
+            let fade = if hidden || cut { 0.5 } else { 1.0 };
             let color = if is_dir && self.folder_color { theme().accent } else { theme().text };
             let (sel, hover) = match renaming.as_deref() == Some(path.as_str()) {
                 true => (false, false),
@@ -8766,6 +8779,10 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             if let Some(list) = with(|u| u.list) {
                 return SendMessageW(list, m, wp, l);
             }
+        }
+        WM_CLIPBOARDUPDATE => {
+            cut_changed();
+            return 0;
         }
         WM_DPICHANGED => {
             let r = *(l as *const RECT);
