@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::iter::once;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,8 @@ const REMEMBERED: usize = 2_000_000;
 /// (drive, folder record) -> what each viewer was told: (viewer key, may list, when asked).
 type Answers = HashMap<(char, u32), Vec<(u64, bool, Instant)>>;
 static ANSWERS: LazyLock<RwLock<Answers>> = LazyLock::new(Default::default);
+/// Counts remembered answers dropped: ranked results built before no longer stand.
+static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// A pipe client, as far as what they may see.
 pub struct Viewer {
@@ -187,7 +190,8 @@ unsafe fn hash_sid(sid: PSID, hash: &mut DefaultHasher) {
 
 impl Visibility for Viewer {
     fn key(&self) -> u64 {
-        self.key
+        // a permission change above a listed folder touches nothing inside it: only the key says it happened
+        self.key.wrapping_add(DROPPED.load(Ordering::Relaxed))
     }
 
     fn lists(&self, drive: char, record: u32, path: &dyn Fn() -> String) -> bool {
@@ -214,8 +218,8 @@ impl Visibility for Viewer {
 
 /// The folder's permissions (may have) changed: ask again next time.
 pub fn forget(drive: char, record: u32) {
-    if ANSWERS.read().contains_key(&(drive, record)) {
-        ANSWERS.write().remove(&(drive, record));
+    if ANSWERS.read().contains_key(&(drive, record)) && ANSWERS.write().remove(&(drive, record)).is_some() {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -226,6 +230,9 @@ pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
     use std::time::Duration;
+
+    /// Held by tests that drop remembered answers (that changes every viewer's key) or compare keys.
+    pub(crate) static SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     /// A scratch folder, its permissions put back and removed on drop.
     pub(crate) struct Scratch(pub PathBuf);
@@ -309,6 +316,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_answer_is_kept_until_the_folder_changes() {
+        let _one = SERIAL.lock();
         let s = Scratch::new("kept");
         let v = viewer("kept");
         assert!(lists(&v, 900, &s.0));
@@ -319,9 +327,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_dropped_answer_retires_results_cached_under_the_old_one() {
+        let _one = SERIAL.lock();
+        let s = Scratch::new("retire");
+        let v = viewer("retire");
+        assert!(lists(&v, 902, &s.0));
+        let before = v.key();
+        forget('T', 903); // never asked about: nothing was built on it
+        assert_eq!(v.key(), before);
+        forget('T', 902);
+        assert_ne!(v.key(), before);
+    }
+
+    #[test]
     fn the_same_user_keeps_one_cache_key() {
+        let _still = SERIAL.lock(); // other tests drop answers, which changes keys
         let (a, b) = (viewer("key-a"), viewer("key-b"));
         assert_eq!(a.key(), b.key());
-        assert_ne!(a.key(), 0);
+        assert_ne!(a.key, 0);
     }
 }

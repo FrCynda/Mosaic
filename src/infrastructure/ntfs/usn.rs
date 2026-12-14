@@ -491,6 +491,7 @@ mod permission_tests {
 
     #[test]
     fn a_permission_change_in_the_journal_is_checked_again() {
+        let _one = crate::infrastructure::service::access::tests::SERIAL.lock();
         let s = Scratch::new("usn");
         let v = viewer("usn");
         let may = || v.lists('J', 901, &|| s.0.to_str().unwrap().to_string());
