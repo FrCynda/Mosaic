@@ -216,9 +216,15 @@ impl Visibility for Viewer {
     }
 }
 
-/// The folder's permissions (may have) changed: ask again next time.
-pub fn forget(drive: char, record: u32) {
-    if ANSWERS.read().contains_key(&(drive, record)) && ANSWERS.write().remove(&(drive, record)).is_some() {
+/// The folder was made or deleted: its number names another now, so ask again next time. Ranked results need no
+/// telling, the index's own change stamps cover what appears and goes.
+pub fn forget(drive: char, record: u32) -> bool {
+    ANSWERS.read().contains_key(&(drive, record)) && ANSWERS.write().remove(&(drive, record)).is_some()
+}
+
+/// The folder's permissions changed: ask again, and retire results ranked under the old answer.
+pub fn permissions_changed(drive: char, record: u32) {
+    if forget(drive, record) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -335,7 +341,10 @@ pub(crate) mod tests {
         let before = v.key();
         forget('T', 903); // never asked about: nothing was built on it
         assert_eq!(v.key(), before);
-        forget('T', 902);
+        forget('T', 902); // made or deleted: the index's own change stamps cover that
+        assert_eq!(v.key(), before);
+        assert!(lists(&v, 902, &s.0));
+        permissions_changed('T', 902);
         assert_ne!(v.key(), before);
     }
 

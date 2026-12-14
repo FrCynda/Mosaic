@@ -405,9 +405,11 @@ fn parse_records(drive: char, buf: &[u8], reader: Option<&MftReader>) -> Vec<Op>
         // Act only on the coalesced final (close) event for each change.
         if reason & USN_REASON_CLOSE != 0 {
             let record_no = file_ref & RECORD_MASK;
-            // who may list this folder is asked again: its permissions changed, or the number now names another
-            if reason & (USN_REASON_SECURITY_CHANGE | USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE) != 0 {
+            // who may list this folder is asked again: the number now names another, or its permissions changed
+            if reason & (USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE) != 0 {
                 crate::infrastructure::service::access::forget(drive, record_no as u32);
+            } else if reason & USN_REASON_SECURITY_CHANGE != 0 {
+                crate::infrastructure::service::access::permissions_changed(drive, record_no as u32);
             }
             if reason & USN_REASON_FILE_DELETE != 0 {
                 ops.push(Op::Delete(record_no));

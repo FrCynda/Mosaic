@@ -838,9 +838,17 @@ impl SearchIndex {
         });
     }
 
-    /// Whether `vis` can browse into folder `record`: it and every folder above it may be listed.
-    pub fn enterable(&self, record: u32, vis: &dyn Visibility) -> bool {
-        self.reachable([record].into_iter(), vis)[&record]
+    /// [`Self::ranked`]'s size order with folder totals taken as unknown (they count what a viewer may not see):
+    /// folders by name, where an unknown size sorts.
+    pub fn unrank_folder_sizes(&self, order: &mut Vec<u32>, opts: &SearchOptions) {
+        let (mut folders, files): (Vec<u32>, Vec<u32>) = order.iter().partition(|&&i| self.recs[i as usize].is_dir());
+        folders.sort_by(|&a, &b| name_cmp(self.lower(a as usize), self.lower(b as usize)));
+        if !opts.ascending {
+            folders.reverse();
+        }
+        let (mut first, then) = if opts.folders_first || opts.ascending { (folders, files) } else { (files, folders) };
+        first.extend(then);
+        *order = first;
     }
 
     /// [`Self::enterable`] of many folders: each folder on the way is asked about once, all of them in parallel.
@@ -863,11 +871,13 @@ impl SearchIndex {
         let listed: HashMap<u32, bool> = all
             .into_par_iter()
             .map(|r| {
-                let path = || match self.path_of(r) {
-                    Some(p) if r != ROOT_RECORD => p,
-                    _ => format!("{}:\\", self.drive),
+                let may = if r == ROOT_RECORD {
+                    vis.lists(self.drive, r, &|| format!("{}:\\", self.drive))
+                } else {
+                    // a folder the index doesn't hold can't be asked about: what's under it isn't shown
+                    self.path_of(r).is_some_and(|p| vis.lists(self.drive, r, &|| p.clone()))
                 };
-                (r, vis.lists(self.drive, r, &path))
+                (r, may)
             })
             .collect();
         wanted
@@ -875,7 +885,8 @@ impl SearchIndex {
             .map(|f| {
                 let (mut cur, mut ok) = (f, true);
                 for _ in 0..MAX_PATH_DEPTH {
-                    ok &= listed[&cur];
+                    // past the depth the first walk took, a side branch can climb to folders it didn't: not shown
+                    ok &= listed.get(&cur).copied().unwrap_or(false);
                     match up(cur) {
                         Some(p) if ok => cur = p,
                         _ => break,
@@ -884,12 +895,6 @@ impl SearchIndex {
                 (f, ok)
             })
             .collect()
-    }
-
-    /// A row's record number, when it is a folder.
-    pub fn folder_record(&self, i: u32) -> Option<u32> {
-        let r = &self.recs[i as usize];
-        r.is_dir().then_some(r.record)
     }
 
     /// Every match as entry positions in final display order (sort, grouping and

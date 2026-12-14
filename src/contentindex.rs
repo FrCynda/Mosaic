@@ -46,7 +46,22 @@ const HOT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(6 * 360
 /// control everywhere under it; a plain user gets create-in-root plus read/execute of what's
 /// already there, so whichever account creates this folder first, the other can still use it).
 fn dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("Mosaic").join("contentindex")
+    program_data().join("Mosaic").join("contentindex")
+}
+
+/// `%ProgramData%` as Windows knows it, not as the variable says: an elevated process removes and makes folders
+/// under it, and the user can set their variables.
+fn program_data() -> PathBuf {
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    // SAFETY: the returned string is read, then freed once.
+    unsafe {
+        SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
+            let path = p.to_string().ok();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+            path
+        })
+    }
+    .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from)
 }
 
 #[derive(Clone, Copy)]
@@ -1112,5 +1127,21 @@ mod tests {
         e.remove("C:/notes/todo.txt").unwrap();
         e.commit().unwrap();
         assert_eq!(e.search("milk", 10).unwrap().len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    /// Folders are emptied and remade under it, by an elevated process: it can't come from a variable the user sets.
+    #[test]
+    fn the_index_folder_does_not_follow_the_environment() {
+        let before = std::env::var_os("ProgramData");
+        std::env::set_var("ProgramData", r"C:\elsewhere");
+        let d = super::dir();
+        match before {
+            Some(v) => std::env::set_var("ProgramData", v),
+            None => std::env::remove_var("ProgramData"),
+        }
+        assert!(!d.starts_with(r"C:\elsewhere"), "{}", d.display());
     }
 }

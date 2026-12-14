@@ -53,7 +53,12 @@ fn ensure_with(dir: &Path, sddl: &str, owners: &[&str]) -> io::Result<()> {
             if locked(dir, owners) {
                 return Ok(());
             }
-            std::fs::remove_dir_all(dir)?; // does not follow links inside either
+            // moved aside first: whoever made it may have left it so it can't be emptied, and the name must be free
+            let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let mut aside = dir.as_os_str().to_owned();
+            aside.push(format!(".untrusted-{since}"));
+            std::fs::rename(dir, &aside)?;
+            let _ = std::fs::remove_dir_all(&aside); // does not follow links inside either
         }
         Ok(_) => std::fs::remove_file(dir)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -154,6 +159,19 @@ mod tests {
         let (dir, me) = (s.0.join("index"), my_sid());
         std::fs::create_dir(&dir).unwrap(); // as an earlier version did: whatever the parent allows
         std::fs::write(dir.join("planted"), "x").unwrap();
+        let (sddl, owners) = only(&me);
+        ensure_with(&dir, &sddl, &owners).unwrap();
+        assert!(!dir.join("planted").exists());
+        assert!(!acl(&dir).contains("(I)"));
+    }
+
+    #[test]
+    fn a_folder_that_refuses_to_be_emptied_is_moved_aside() {
+        let s = Scratch::new("locked-stubborn");
+        let (dir, me) = (s.0.join("index"), my_sid());
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("planted"), "x").unwrap();
+        crate::infrastructure::service::access::tests::deny_read(&dir); // can't be listed, so not deleted
         let (sddl, owners) = only(&me);
         ensure_with(&dir, &sddl, &owners).unwrap();
         assert!(!dir.join("planted").exists());

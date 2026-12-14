@@ -121,18 +121,20 @@ impl Catalog {
         };
 
         let contents = matcher.reads_contents();
-        // what this viewer may see of a volume's ranked order; and a row, without a size it may not learn
+        // what this viewer may see of a volume's ranked order; and a row as they may know it: a folder's total counts
+        // files at any depth, seen or not
         let visible = |v: &SearchIndex, order: &mut Vec<u32>| {
             if let Some(vis) = viewer {
                 v.retain_visible(order, vis, contents);
+                if matches!(opts.sort, SortKey::Size) {
+                    v.unrank_folder_sizes(order, opts);
+                }
             }
         };
         let row = |v: &SearchIndex, i: u32| {
             let mut hit = v.hit(i);
-            if let (Some(vis), Some(folder)) = (viewer, v.folder_record(i)) {
-                if !v.enterable(folder, vis) {
-                    hit.size = -1;
-                }
+            if viewer.is_some() && hit.is_dir {
+                hit.size = -1;
             }
             hit
         };
@@ -152,7 +154,14 @@ impl Catalog {
                 let page = |order: &[u32], stamp: Option<u64>| SearchResult {
                     total: order.len(),
                     took_ms: 0,
-                    hits: order.iter().skip(opts.offset).take(opts.limit).filter(|&&i| only.contains(i)).map(|&i| row(only, i)).collect(),
+                    hits: {
+                        let mut rows: Vec<u32> = order.iter().skip(opts.offset).take(opts.limit).copied().filter(|&i| only.contains(i)).collect();
+                        // an older order pages on as it was: what has since moved out of sight is left out here
+                        if let Some(vis) = viewer {
+                            only.retain_visible(&mut rows, vis, contents);
+                        }
+                        rows.iter().map(|&i| row(only, i)).collect()
+                    },
                     error: None,
                     capped: false,
                     stamp: stamp.map(version),
@@ -199,7 +208,7 @@ impl Catalog {
                 let mut order = only.ranked(opts, &matcher); // outside the lock: pages of the current view keep flowing
                 visible(only, &mut order);
                 if let Some(field) = &distinct {
-                    order = dedup_order(only, order, field);
+                    order = dedup_order(order, field, |i| row(only, i));
                 }
                 let res = page(&order, dirs.as_ref().map(|_| stamp));
                 if let Some(dirs) = dirs.filter(|_| order.len() <= LISTING_MAX) {
@@ -235,8 +244,8 @@ impl Catalog {
                         let mut order = ranked(v);
                         let keys = match &distinct {
                             Some(field) => {
-                                order = dedup_order(v, order, field);
-                                order.iter().map(|&i| dedup_key(&v.hit(i), field)).collect()
+                                order = dedup_order(order, field, |i| row(v, i));
+                                order.iter().map(|&i| dedup_key(&row(v, i), field)).collect()
                             }
                             None => Default::default(),
                         };
@@ -340,9 +349,9 @@ fn dedup_hits(hits: &mut Vec<Hit>, field: &str) {
 
 /// Same as `dedup_hits`, but over a single volume's ranked record order directly, so the caller
 /// can cache the already-deduped order (see the view cache above) instead of re-deduping per page.
-fn dedup_order(idx: &SearchIndex, order: Vec<u32>, field: &str) -> Vec<u32> {
+fn dedup_order(order: Vec<u32>, field: &str, hit: impl Fn(u32) -> Hit) -> Vec<u32> {
     let mut seen = std::collections::HashSet::new();
-    order.into_iter().filter(|&i| seen.insert(dedup_key(&idx.hit(i), field))).collect()
+    order.into_iter().filter(|&i| seen.insert(dedup_key(&hit(i), field))).collect()
 }
 
 /// Compare two merged hits by a sort column, ascending.
@@ -493,9 +502,65 @@ mod tests {
         let c = catalog("C");
         let bob = ask(&c, &BOB, "bob");
         assert_eq!(bob.hits[0].size, -1);
-        assert_eq!(ask(&c, &ALL, "bob").hits[0].size, 20);
+        assert_eq!(c.search(&SearchOptions { query: "bob".into(), limit: 9, ..SearchOptions::default() }).hits[0].size, 20);
+        // a folder above it totals what's inside `bob` too
+        assert_eq!(ask(&c, &BOB, "users folder:").hits[0].size, -1);
         assert_eq!(ask(&c, &BOB, "!empty: bob").total, 0);
         assert_eq!(ask(&c, &BOB, "empty: bob").total, 0);
+    }
+
+    #[test]
+    fn folder_totals_shape_neither_the_order_nor_the_count() {
+        let mut c = catalog("C");
+        for r in [raw(30, 5, "a-big", true), raw(31, 30, "x.bin", false), raw(32, 30, "y.bin", false), raw(33, 5, "b-small", true)] {
+            c.volume_mut('C').unwrap().apply_upsert(r);
+        }
+        let by_size = |ascending, query: &str| c.search_as(&SearchOptions { query: query.into(), limit: 100, sort: SortKey::Size, ascending, ..SearchOptions::default() }, Some(&ALL));
+        assert_eq!(names(&by_size(true, "folder: -").hits), ["a-big", "b-small"]);
+        assert_eq!(names(&by_size(false, "folder: -").hits), ["b-small", "a-big"]);
+        // every folder's size is unknown to them: one value
+        assert_eq!(by_size(true, "folder: distinct:size").total, 1);
+        assert_eq!(catalog("CD").search_as(&SearchOptions { query: "folder: distinct:size".into(), limit: 9, ..SearchOptions::default() }, Some(&ALL)).total, 1);
+    }
+
+    #[test]
+    fn a_folder_moved_out_of_sight_takes_its_entries_from_later_pages() {
+        let mut c = catalog("C");
+        c.volume_mut('C').unwrap().apply_upsert(raw(40, 10, "work", true));
+        c.volume_mut('C').unwrap().apply_upsert(raw(41, 40, "zz-notes.txt", false));
+        let page = |c: &Catalog, offset| c.search_as(&SearchOptions { limit: 2, offset, ..SearchOptions::default() }, Some(&BOB));
+        assert!(page(&c, 0).total > 2);
+        c.volume_mut('C').unwrap().apply_upsert(raw(40, 11, "work", true)); // into `bob`
+        let later: Vec<String> = (1..4).flat_map(|n| page(&c, n * 2).hits).map(|h| h.path).collect();
+        assert!(later.iter().all(|p| !p.contains("zz-notes")), "{later:?}");
+    }
+
+    #[test]
+    fn an_entry_whose_folders_are_unknown_is_not_shown() {
+        let mut c = catalog("C");
+        c.volume_mut('C').unwrap().apply_upsert(raw(50, 999, "stray.txt", false));
+        c.volume_mut('C').unwrap().apply_upsert(raw(51, 998, "stray-dir", true));
+        c.volume_mut('C').unwrap().apply_upsert(raw(52, 51, "stray-too.txt", false));
+        assert_eq!(ask(&c, &BOB, "stray").total, 0);
+    }
+
+    /// A tree deeper than the walk's bound, with branches hanging off it, is cut short, never a crash.
+    #[test]
+    fn a_very_deep_tree_is_no_crash() {
+        let mut v = SearchIndex::from_parts('C', Vec::new(), Vec::new());
+        let depth = 4300u64;
+        for n in 0..depth {
+            v.apply_upsert(raw(100 + n, if n == 0 { 5 } else { 99 + n }, "d", true));
+        }
+        v.apply_upsert(raw(9000, 99 + depth, "probe", false));
+        for k in 0..30 {
+            // a side folder near the bottom: its walk up goes further than the deepest one's did
+            v.apply_upsert(raw(10_000 + k, 100 + depth - 100 + k, "side", true));
+            v.apply_upsert(raw(11_000 + k, 10_000 + k, "probe", false));
+        }
+        let mut c = Catalog::default();
+        c.upsert_volume(v);
+        assert!(ask(&c, &ALL, "probe").total <= 31);
     }
 
     #[test]
