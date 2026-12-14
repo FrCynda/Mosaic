@@ -294,6 +294,18 @@ impl Matcher {
         }
     }
 
+    /// Whether matching looks inside the folders it tests (`empty:`), not only at their names.
+    pub fn reads_contents(&self) -> bool {
+        fn any(e: &Expr) -> bool {
+            match e {
+                Expr::Pred(p) => matches!(p, Pred::Empty),
+                Expr::Not(inner) => any(inner),
+                Expr::And(parts) | Expr::Or(parts) => parts.iter().any(any),
+            }
+        }
+        self.root.as_ref().is_some_and(any)
+    }
+
     /// Whether matching requires the reconstructed full path.
     pub fn needs_path(&self) -> bool {
         self.needs_path

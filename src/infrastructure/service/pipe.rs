@@ -14,6 +14,7 @@ use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, 
 use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW};
 use windows_sys::Win32::System::IO::CancelIoEx;
 
+use super::access::Viewer;
 use super::security::PipeSecurity;
 
 // Pipe open/mode flags (defined locally to avoid feature churn).
@@ -105,6 +106,11 @@ impl Write for PipeConnection {
 }
 
 impl PipeConnection {
+    /// Who is at the other end. Ask only after reading from them: Windows allows impersonation from then on.
+    pub fn viewer(&self) -> Result<Viewer, String> {
+        Viewer::of_client(self.handle)
+    }
+
     /// A token to cancel this connection's in-flight blocking I/O from another
     /// thread, so a server can enforce a per-request deadline. The token borrows
     /// the handle without owning it, so it must not outlive the connection — the

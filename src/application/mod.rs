@@ -9,6 +9,7 @@ pub mod indexer;
 pub mod ipc;
 pub mod search;
 pub mod status;
+pub mod visibility;
 
 pub use catalog::Catalog;
 pub use error::{IndexError, IndexResult};

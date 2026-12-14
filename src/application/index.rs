@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::application::error::IndexResult;
 use crate::application::indexer::{RawRecord, VolumeEnumerator};
+use crate::application::visibility::Visibility;
 use crate::application::search::{EntryView, Matcher, SearchOptions, SortKey};
 
 /// NTFS reserves record 5 for the volume root directory.
@@ -823,18 +824,72 @@ impl SearchIndex {
         }
     }
 
-    /// Run a compiled search and return up to `opts.limit` rows with full paths.
-    pub fn search(&self, opts: &SearchOptions, matcher: &Matcher) -> SearchResult {
-        let order = self.ranked(opts, matcher);
-        let hits = order.iter().skip(opts.offset).take(opts.limit).map(|&i| self.hit(i)).collect();
-        SearchResult {
-            total: order.len(),
-            took_ms: 0,
-            hits,
-            error: None,
-            capped: false,
-            stamp: None,
+    /// Takes out of `order` what `vis` may not see: an entry is seen when every folder above it may be listed, as if
+    /// browsed to. With `contents` (the query looked inside folders), a folder must be listable itself too.
+    pub fn retain_visible(&self, order: &mut Vec<u32>, vis: &dyn Visibility, contents: bool) {
+        let folders = order.iter().flat_map(|&i| {
+            let r = &self.recs[i as usize];
+            [r.parent, if contents && r.is_dir() { r.record } else { r.parent }]
+        });
+        let seen = self.reachable(folders, vis);
+        order.retain(|&i| {
+            let r = &self.recs[i as usize];
+            seen[&r.parent] && (!contents || !r.is_dir() || seen[&r.record])
+        });
+    }
+
+    /// Whether `vis` can browse into folder `record`: it and every folder above it may be listed.
+    pub fn enterable(&self, record: u32, vis: &dyn Visibility) -> bool {
+        self.reachable([record].into_iter(), vis)[&record]
+    }
+
+    /// [`Self::enterable`] of many folders: each folder on the way is asked about once, all of them in parallel.
+    fn reachable(&self, folders: impl Iterator<Item = u32>, vis: &dyn Visibility) -> HashMap<u32, bool> {
+        let up = |record: u32| {
+            let p = (record != ROOT_RECORD).then(|| self.first.get(record as usize).copied().filter(|&p| p != NONE))??;
+            Some(self.recs[p as usize].parent)
+        };
+        let wanted: std::collections::HashSet<u32> = folders.collect();
+        let mut all = wanted.clone();
+        for &f in &wanted {
+            let mut cur = f;
+            for _ in 0..MAX_PATH_DEPTH {
+                match up(cur) {
+                    Some(p) if all.insert(p) => cur = p,
+                    _ => break,
+                }
+            }
         }
+        let listed: HashMap<u32, bool> = all
+            .into_par_iter()
+            .map(|r| {
+                let path = || match self.path_of(r) {
+                    Some(p) if r != ROOT_RECORD => p,
+                    _ => format!("{}:\\", self.drive),
+                };
+                (r, vis.lists(self.drive, r, &path))
+            })
+            .collect();
+        wanted
+            .into_iter()
+            .map(|f| {
+                let (mut cur, mut ok) = (f, true);
+                for _ in 0..MAX_PATH_DEPTH {
+                    ok &= listed[&cur];
+                    match up(cur) {
+                        Some(p) if ok => cur = p,
+                        _ => break,
+                    }
+                }
+                (f, ok)
+            })
+            .collect()
+    }
+
+    /// A row's record number, when it is a folder.
+    pub fn folder_record(&self, i: u32) -> Option<u32> {
+        let r = &self.recs[i as usize];
+        r.is_dir().then_some(r.record)
     }
 
     /// Every match as entry positions in final display order (sort, grouping and

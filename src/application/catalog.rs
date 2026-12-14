@@ -9,6 +9,7 @@ use rayon::prelude::*;
 
 use crate::application::index::{name_cmp, Hit, NameKey, SearchIndex, SearchResult};
 use crate::application::search::{extract_distinct, Matcher, SearchOptions, SortKey};
+use crate::application::visibility::Visibility;
 
 /// All indexed volumes.
 #[derive(Default)]
@@ -98,6 +99,11 @@ impl Catalog {
 
     /// Search every volume and return one merged, ranked, truncated result set.
     pub fn search(&self, opts: &SearchOptions) -> SearchResult {
+        self.search_as(opts, None)
+    }
+
+    /// [`Self::search`] as `viewer` may see it (`None`: everything).
+    pub fn search_as(&self, opts: &SearchOptions, viewer: Option<&dyn Visibility>) -> SearchResult {
         let start = Instant::now();
         // `distinct:`/`unique:` aggregates over the whole ranked result, not a per-entry test, so
         // it's pulled out of the query before compiling and applied after ranking below.
@@ -112,6 +118,23 @@ impl Catalog {
         let matcher = match Matcher::compile(opts) {
             Ok(m) => m,
             Err(e) => return SearchResult::error(e, start.elapsed().as_millis()),
+        };
+
+        let contents = matcher.reads_contents();
+        // what this viewer may see of a volume's ranked order; and a row, without a size it may not learn
+        let visible = |v: &SearchIndex, order: &mut Vec<u32>| {
+            if let Some(vis) = viewer {
+                v.retain_visible(order, vis, contents);
+            }
+        };
+        let row = |v: &SearchIndex, i: u32| {
+            let mut hit = v.hit(i);
+            if let (Some(vis), Some(folder)) = (viewer, v.folder_record(i)) {
+                if !v.enterable(folder, vis) {
+                    hit.size = -1;
+                }
+            }
+            hit
         };
 
         let mut result = match self.volumes.as_slice() {
@@ -129,7 +152,7 @@ impl Catalog {
                 let page = |order: &[u32], stamp: Option<u64>| SearchResult {
                     total: order.len(),
                     took_ms: 0,
-                    hits: order.iter().skip(opts.offset).take(opts.limit).filter(|&&i| only.contains(i)).map(|&i| only.hit(i)).collect(),
+                    hits: order.iter().skip(opts.offset).take(opts.limit).filter(|&&i| only.contains(i)).map(|&i| row(only, i)).collect(),
                     error: None,
                     capped: false,
                     stamp: stamp.map(version),
@@ -139,6 +162,9 @@ impl Catalog {
                 let mut key = serde_json::to_string(&SearchOptions { offset: 0, limit: 0, ..opts.clone() }).unwrap_or_default();
                 if let Some(f) = &distinct {
                     key += &format!("\0distinct={f}");
+                }
+                if let Some(vis) = viewer {
+                    key += &format!("\0viewer={}", vis.key());
                 }
                 // Only a new or refreshed search (its first page) re-ranks after index changes; later pages reuse its
                 // view, so disk churn (a re-rank every second or so) never stalls a scroll.
@@ -150,6 +176,7 @@ impl Catalog {
                     }
                     // everything, by name (the empty search box): take in just what changed since
                     if matcher.matches_all() && matches!(opts.sort, SortKey::Name) && distinct.is_none() && only.patch_all(&mut v.order, v.stamp, opts) {
+                        visible(only, &mut v.order); // the patch put back whatever changed, seen or not
                         (v.generation, v.stamp) = (self.generation, only.stamp());
                         return page(&v.order, None);
                     }
@@ -170,6 +197,7 @@ impl Catalog {
                 }
                 let stamp = only.stamp();
                 let mut order = only.ranked(opts, &matcher); // outside the lock: pages of the current view keep flowing
+                visible(only, &mut order);
                 if let Some(field) = &distinct {
                     order = dedup_order(only, order, field);
                 }
@@ -196,18 +224,26 @@ impl Catalog {
                 per.offset = 0;
                 // distinct: each volume's own distinct rows (its plain top ones could all be one value), and every
                 // value it has, for the total across volumes
-                let parts: Vec<(SearchResult, std::collections::HashSet<String>)> = match &distinct {
-                    Some(field) => many
-                        .par_iter()
-                        .map(|v| {
-                            let order = dedup_order(v, v.ranked(opts, &matcher), field);
-                            let keys = order.iter().map(|&i| dedup_key(&v.hit(i), field)).collect();
-                            let hits = order.iter().take(per.limit).map(|&i| v.hit(i)).collect();
-                            (SearchResult { hits, ..Default::default() }, keys)
-                        })
-                        .collect(),
-                    None => many.par_iter().map(|v| (v.search(&per, &matcher), Default::default())).collect(),
+                let ranked = |v: &SearchIndex| {
+                    let mut order = v.ranked(opts, &matcher);
+                    visible(v, &mut order);
+                    order
                 };
+                let parts: Vec<(SearchResult, std::collections::HashSet<String>)> = many
+                    .par_iter()
+                    .map(|v| {
+                        let mut order = ranked(v);
+                        let keys = match &distinct {
+                            Some(field) => {
+                                order = dedup_order(v, order, field);
+                                order.iter().map(|&i| dedup_key(&v.hit(i), field)).collect()
+                            }
+                            None => Default::default(),
+                        };
+                        let hits = order.iter().take(per.limit).map(|&i| row(v, i)).collect();
+                        (SearchResult { total: order.len(), hits, ..Default::default() }, keys)
+                    })
+                    .collect();
                 let mut total = parts.iter().map(|p| p.0.total).sum();
                 let mut keys = std::collections::HashSet::new();
                 let mut hits: Vec<Hit> = Vec::new();
@@ -351,6 +387,127 @@ mod tests {
 
     fn names(hits: &[Hit]) -> Vec<&str> {
         hits.iter().map(|h| h.name.as_str()).collect()
+    }
+
+    /// May list every folder but those named.
+    struct Deny(u64, &'static [&'static str]);
+
+    impl Visibility for Deny {
+        fn key(&self) -> u64 {
+            self.0
+        }
+        fn lists(&self, _: char, _: u32, path: &dyn Fn() -> String) -> bool {
+            !self.1.contains(&path().as_str())
+        }
+    }
+
+    const BOB: Deny = Deny(1, &[r"C:\users\bob"]);
+    const ALL: Deny = Deny(2, &[]);
+
+    fn raw(record: u64, parent: u64, name: &str, is_dir: bool) -> crate::application::RawRecord {
+        crate::application::RawRecord {
+            record_no: record,
+            parent_no: parent,
+            seq: 0,
+            parent_seq: 0,
+            name: name.into(),
+            is_dir,
+            size: (!is_dir).then_some(10),
+            modified_ft: 0,
+            created_ft: 0,
+            accessed_ft: 0,
+            attributes: if is_dir { 0x10 } else { 0 },
+        }
+    }
+
+    /// `users\bob\diary.txt`, `users\bob\deep\plan.txt`, `users\public.txt`, and an empty folder `users\bob\hollow`.
+    fn volume(drive: char) -> SearchIndex {
+        let mut v = SearchIndex::from_parts(drive, Vec::new(), Vec::new());
+        for r in [
+            raw(10, 5, "users", true),
+            raw(11, 10, "bob", true),
+            raw(12, 11, "diary.txt", false),
+            raw(13, 11, "deep", true),
+            raw(14, 13, "plan.txt", false),
+            raw(15, 10, "public.txt", false),
+            raw(16, 11, "hollow", true),
+        ] {
+            v.apply_upsert(r);
+        }
+        v
+    }
+
+    fn catalog(drives: &str) -> Catalog {
+        let mut c = Catalog::default();
+        drives.chars().for_each(|d| c.upsert_volume(volume(d)));
+        c
+    }
+
+    fn ask(c: &Catalog, v: &Deny, query: &str) -> SearchResult {
+        c.search_as(&SearchOptions { query: query.into(), limit: 100, ..SearchOptions::default() }, Some(v))
+    }
+
+    fn sorted(r: &SearchResult) -> Vec<&str> {
+        let mut n = names(&r.hits);
+        n.sort_unstable();
+        n
+    }
+
+    #[test]
+    fn nothing_below_an_unlistable_folder_is_found_or_counted() {
+        let c = catalog("C");
+        let r = ask(&c, &BOB, "");
+        // `bob` itself is a name in `users`, which may be listed; nothing under it, at any depth
+        assert_eq!(sorted(&r), ["bob", "public.txt", "users"]);
+        assert_eq!(r.total, 3);
+        assert_eq!(ask(&c, &BOB, "diary").total, 0);
+        assert_eq!(ask(&c, &BOB, "plan").total, 0);
+        assert_eq!(ask(&c, &BOB, r#"child:"C:\users\bob""#).total, 0);
+    }
+
+    #[test]
+    fn one_viewers_cached_results_are_not_anothers() {
+        let c = catalog("C");
+        let page = |v: &Deny, offset| c.search_as(&SearchOptions { limit: 2, offset, ..SearchOptions::default() }, Some(v));
+        assert_eq!(page(&ALL, 0).total, 7);
+        assert_eq!(page(&BOB, 0).total, 3);
+        assert_eq!(page(&BOB, 2).total, 3);
+        assert_eq!(page(&ALL, 2).total, 7);
+        let child = r#"child:"C:\users\bob""#;
+        assert_eq!(ask(&c, &ALL, child).total, 3);
+        assert_eq!(ask(&c, &BOB, child).total, 0);
+    }
+
+    #[test]
+    fn files_made_after_the_view_was_ranked_stay_hidden() {
+        let mut c = catalog("C");
+        let first = |c: &Catalog| c.search_as(&SearchOptions { limit: 2, ..SearchOptions::default() }, Some(&BOB));
+        assert_eq!(first(&c).total, 3);
+        c.volume_mut('C').unwrap().apply_upsert(raw(20, 11, "new.txt", false));
+        assert_eq!(first(&c).total, 3);
+        assert_eq!(ask(&c, &BOB, "new").total, 0);
+    }
+
+    #[test]
+    fn an_unlistable_folder_tells_neither_its_size_nor_whether_it_is_empty() {
+        let c = catalog("C");
+        let bob = ask(&c, &BOB, "bob");
+        assert_eq!(bob.hits[0].size, -1);
+        assert_eq!(ask(&c, &ALL, "bob").hits[0].size, 20);
+        assert_eq!(ask(&c, &BOB, "!empty: bob").total, 0);
+        assert_eq!(ask(&c, &BOB, "empty: bob").total, 0);
+    }
+
+    #[test]
+    fn distinct_and_several_drives_are_filtered_too() {
+        assert_eq!(ask(&catalog("C"), &BOB, "distinct:ext").total, 2);
+        let d = Deny(3, &[r"C:\users\bob", r"D:\users\bob"]);
+        let c = catalog("CD");
+        let r = ask(&c, &d, "txt");
+        assert_eq!(sorted(&r), ["public.txt", "public.txt"]);
+        assert_eq!(r.total, 2);
+        assert_eq!(ask(&c, &d, "distinct:name txt").total, 1);
+        assert!(ask(&c, &d, "bob").hits.iter().all(|h| h.size == -1));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! [`scm`] install/uninstall/start/stop/status. The GUI talks to it through
 //! `presentation::backend`.
 
+pub mod access;
 pub mod client;
 pub mod framing;
 pub mod host;
