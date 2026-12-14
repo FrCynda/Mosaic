@@ -258,7 +258,7 @@ pub(crate) mod tests {
     }
 
     /// This process as the service sees it when it connects.
-    fn viewer(tag: &str) -> Viewer {
+    pub(crate) fn viewer(tag: &str) -> Viewer {
         let name = format!(r"\\.\pipe\att-test-access-{tag}-{}", std::process::id());
         let server_name = name.clone();
         let server = std::thread::spawn(move || {

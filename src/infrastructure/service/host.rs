@@ -20,8 +20,12 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
 
+use rayon::prelude::*;
+
 use crate::application::ipc::{Request, Response, PIPE_NAME, PROTOCOL_VERSION};
+use crate::application::visibility::Visibility;
 use crate::infrastructure::indexing::Indexer;
+use crate::infrastructure::service::access::Viewer;
 use crate::infrastructure::service::framing::{read_frame, write_frame, MAX_REQUEST};
 use crate::infrastructure::service::pipe::{PipeConnection, PipeServer};
 
@@ -259,6 +263,38 @@ fn serve_connection(mut conn: PipeConnection, indexer: &Indexer, timeout: Durati
     let _ = watchdog.join();
 }
 
+/// The first `want` of `paths` that `viewer` may read.
+fn readable(paths: Vec<String>, viewer: &Viewer, want: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    // a chunk at a time: the best hits are first, and usually enough
+    for chunk in paths.chunks(256) {
+        let may: Vec<bool> = chunk.par_iter().map(|p| viewer.reads(p)).collect();
+        out.extend(chunk.iter().zip(may).filter(|c| c.1).map(|c| c.0.clone()));
+        if out.len() >= want {
+            break;
+        }
+    }
+    out.truncate(want);
+    out
+}
+
+/// Content search as `viewer` may see it: hits they can't read don't count toward `want`.
+fn content_for(query: &str, viewer: &Viewer, want: usize) -> Result<Vec<String>, String> {
+    let search = |ask| crate::contentindex::search(query, ask).map(|hits| hits.into_iter().map(|(p, _)| p).collect::<Vec<_>>());
+    if viewer.unrestricted() {
+        return search(want);
+    }
+    // twice as many first; everything only when too few of those were theirs to see
+    let ask = want.saturating_mul(2).clamp(1000.min(MAX_SERVICE_HITS), MAX_SERVICE_HITS);
+    let hits = search(ask)?;
+    let more = hits.len() >= ask && ask < MAX_SERVICE_HITS;
+    let mine = readable(hits, viewer, want);
+    if mine.len() < want && more {
+        return Ok(readable(search(MAX_SERVICE_HITS)?, viewer, want));
+    }
+    Ok(mine)
+}
+
 /// Serve exactly one request on a connection. A malformed request is answered
 /// with [`Response::Error`] (so the client sees a clear failure rather than a
 /// dropped pipe) and the connection then closes.
@@ -270,16 +306,24 @@ fn handle_connection(conn: &mut PipeConnection, indexer: &Indexer) -> std::io::R
         }
     };
 
+    // The service sees everything; a search is answered with what the one asking could browse to. No telling who
+    // that is, no answer.
     let response = match request {
         Request::Search(mut options) => {
             LAST_SEARCH.store(uptime_s(), Ordering::Relaxed);
             options.limit = options.limit.min(MAX_SERVICE_HITS);
-            Response::Search(indexer.catalog().read().search(&options))
+            match conn.viewer() {
+                Ok(viewer) => {
+                    let restrict = (!viewer.unrestricted()).then_some(&viewer as &dyn Visibility);
+                    Response::Search(indexer.catalog().read().search_as(&options, restrict))
+                }
+                Err(e) => Response::Error(e),
+            }
         }
         Request::Content { query, limit } => {
             LAST_SEARCH.store(uptime_s(), Ordering::Relaxed);
-            match crate::contentindex::search(&query, limit.min(MAX_SERVICE_HITS)) {
-                Ok(hits) => Response::Content(hits.into_iter().map(|(p, _)| p).collect()),
+            match conn.viewer().and_then(|viewer| content_for(&query, &viewer, limit.min(MAX_SERVICE_HITS))) {
+                Ok(paths) => Response::Content(paths),
                 Err(e) => Response::Error(e),
             }
         }
@@ -324,5 +368,77 @@ mod tests {
         let client = connect(&name, Duration::from_secs(2)).expect("connect");
         server.join().expect("server thread");
         drop(client);
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use crate::application::{RawRecord, SearchIndex, SearchOptions};
+    use crate::infrastructure::service::access::tests::{deny_read, viewer, Scratch};
+    use crate::infrastructure::service::framing::MAX_RESPONSE;
+    use crate::infrastructure::service::pipe::connect;
+
+    /// An index of `files` (full paths) and the folders on their way, as a scan of their drive would hold them.
+    fn index_of(files: &[std::path::PathBuf]) -> SearchIndex {
+        let drive = files[0].to_str().unwrap().chars().next().unwrap().to_ascii_uppercase();
+        let mut index = SearchIndex::from_parts(drive, Vec::new(), Vec::new());
+        let mut records = std::collections::HashMap::<String, u64>::new();
+        for file in files {
+            let parts: Vec<&str> = file.to_str().unwrap().split('\\').skip(1).collect();
+            let mut parent = 5;
+            for (n, part) in parts.iter().enumerate() {
+                let next = 1000 + records.len() as u64;
+                let key = parts[..=n].join("\\");
+                let new = !records.contains_key(&key);
+                let record = *records.entry(key).or_insert(next);
+                if new {
+                    let is_dir = n + 1 < parts.len();
+                    index.apply_upsert(RawRecord { record_no: record, parent_no: parent, seq: 0, parent_seq: 0, name: part.to_string(), is_dir, size: (!is_dir).then_some(1), modified_ft: 0, created_ft: 0, accessed_ft: 0, attributes: if is_dir { 0x10 } else { 0 } });
+                }
+                parent = record;
+            }
+        }
+        index
+    }
+
+    #[test]
+    fn a_search_over_the_pipe_names_only_what_the_client_may_see() {
+        let s = Scratch::new("pipe");
+        let private = s.0.join("private");
+        std::fs::create_dir(&private).unwrap();
+        let (seen, hidden) = (s.0.join("zq7-seen.txt"), private.join("zq7-hidden.txt"));
+        for f in [&seen, &hidden] {
+            std::fs::write(f, "x").unwrap();
+        }
+        deny_read(&private);
+        let indexer = Indexer::new();
+        indexer.catalog().write().upsert_volume(index_of(&[seen.clone(), hidden]));
+
+        let name = format!(r"\\.\pipe\att-test-visible-{}", std::process::id());
+        let server_name = name.clone();
+        let server = thread::spawn(move || {
+            let conn = PipeServer::new(&server_name).unwrap().accept().unwrap();
+            serve_connection(conn, &indexer, Duration::from_secs(5));
+        });
+        let mut client = connect(&name, Duration::from_secs(2)).unwrap();
+        let options = SearchOptions { query: "zq7".into(), limit: 10, show_hidden: true, show_system: true, ..SearchOptions::default() };
+        write_frame(&mut client, &Request::Search(options)).unwrap();
+        let Response::Search(result) = read_frame(&mut client, MAX_RESPONSE).unwrap() else { panic!("not a result") };
+        server.join().unwrap();
+        assert_eq!(result.error, None);
+        assert_eq!(result.total, 1);
+        assert!(result.hits[0].path.eq_ignore_ascii_case(seen.to_str().unwrap()), "{}", result.hits[0].path);
+    }
+
+    #[test]
+    fn content_hits_are_the_ones_the_client_may_read_up_to_the_limit() {
+        let s = Scratch::new("content");
+        let files: Vec<String> = (0..4).map(|i| s.0.join(format!("{i}.txt")).to_str().unwrap().to_string()).collect();
+        files.iter().for_each(|f| std::fs::write(f, "x").unwrap());
+        deny_read(std::path::Path::new(&files[0]));
+        let v = viewer("content");
+        assert_eq!(readable(files.clone(), &v, 2), files[1..3]);
+        assert_eq!(readable(files.clone(), &v, 10), files[1..]);
     }
 }

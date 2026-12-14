@@ -220,6 +220,23 @@ impl Engine {
     }
 }
 
+/// The index holds words from every user's files: its folder is made SYSTEM's and administrators' alone before
+/// anything in it is read or written. One made by anyone else, or left open, is thrown away (and indexed anew).
+fn prepare() -> Result<(), String> {
+    static DONE: OnceLock<()> = OnceLock::new();
+    static PREPARING: Mutex<()> = Mutex::new(());
+    let _g = PREPARING.lock();
+    if DONE.get().is_none() {
+        let d = dir();
+        let root = d.parent().expect("under ProgramData");
+        crate::infrastructure::locked_dir::ensure(root)
+            .and_then(|()| std::fs::create_dir_all(&d))
+            .map_err(|e| format!("content index unavailable: {e}"))?;
+        let _ = DONE.set(());
+    }
+    Ok(())
+}
+
 /// Opened on first use. A failure isn't cached: the next call tries again, rather than leaving
 /// content search (or, in the indexing process, all indexing) dead for the rest of the session.
 ///
@@ -237,9 +254,9 @@ fn engine() -> Result<&'static Engine, String> {
     if let Some(e) = E.get() {
         return Ok(e);
     }
+    prepare()?;
     let (schema, fields) = schema();
     let d = dir();
-    let _ = std::fs::create_dir_all(&d);
     let engine = open_index(&d, schema).and_then(|i| Engine::open(i, fields)).map_err(|e| format!("content index unavailable: {e}"))?;
     Ok(E.get_or_init(|| engine))
 }
@@ -547,6 +564,9 @@ fn done_path() -> PathBuf {
 
 /// Whether the last session left the index complete, consuming the marker: a crash this session leaves none behind.
 pub fn take_done() -> bool {
+    if prepare().is_err() {
+        return false;
+    }
     let done = done_path().exists() && dir().join("meta.json").exists();
     let _ = std::fs::remove_file(done_path());
     // left by a build that purged Windows/ProgramData/AppData from the index: one full pass brings them back

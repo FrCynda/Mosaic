@@ -24,7 +24,9 @@ const FSCTL_QUERY_USN_JOURNAL: u32 = 0x0009_00F4;
 const FSCTL_READ_USN_JOURNAL: u32 = 0x0009_00BB;
 
 // USN reason flags.
+const USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
 const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
+const USN_REASON_SECURITY_CHANGE: u32 = 0x0000_0800;
 const USN_REASON_HARD_LINK_CHANGE: u32 = 0x0001_0000;
 const USN_REASON_CLOSE: u32 = 0x8000_0000;
 
@@ -185,7 +187,7 @@ pub fn catch_up(
 
         let next = i64::from_le_bytes(out[0..8].try_into().unwrap());
         if returned > 8 {
-            for op in parse_records(&out[..returned], reader.as_ref()) {
+            for op in parse_records(drive, &out[..returned], reader.as_ref()) {
                 apply_op(index, op, sink); // the content index hears about changes made while we were off
             }
         }
@@ -345,7 +347,7 @@ fn run(
 
         let ops = if returned > 8 {
             wait = false;
-            parse_records(&out[..returned], reader.as_ref())
+            parse_records(drive, &out[..returned], reader.as_ref())
         } else {
             // Nothing new.
             // Once enough changes piled up, sort under a read lock and only compact under the write lock, so
@@ -382,7 +384,7 @@ fn run(
 /// Parse the USN_RECORD_V2 entries that follow the leading 8-byte next-USN. When
 /// `reader` is available each upsert is enriched from the live MFT record with
 /// the size and creation/modified/access times the journal does not carry.
-fn parse_records(buf: &[u8], reader: Option<&MftReader>) -> Vec<Op> {
+fn parse_records(drive: char, buf: &[u8], reader: Option<&MftReader>) -> Vec<Op> {
     let mut ops = Vec::new();
     let mut p = 8usize;
 
@@ -403,6 +405,10 @@ fn parse_records(buf: &[u8], reader: Option<&MftReader>) -> Vec<Op> {
         // Act only on the coalesced final (close) event for each change.
         if reason & USN_REASON_CLOSE != 0 {
             let record_no = file_ref & RECORD_MASK;
+            // who may list this folder is asked again: its permissions changed, or the number now names another
+            if reason & (USN_REASON_SECURITY_CHANGE | USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE) != 0 {
+                crate::infrastructure::service::access::forget(drive, record_no as u32);
+            }
             if reason & USN_REASON_FILE_DELETE != 0 {
                 ops.push(Op::Delete(record_no));
             } else {
@@ -466,4 +472,33 @@ fn enrich(mut raw: RawRecord, file_ref: u64, reader: Option<&MftReader>) -> RawR
         raw.attributes = meta.attributes;
     }
     raw
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use crate::application::visibility::Visibility;
+    use crate::infrastructure::service::access::tests::{deny_read, viewer, Scratch};
+
+    /// A journal read holding one closed record.
+    fn journal(record: u64, reason: u32) -> Vec<u8> {
+        let mut b = vec![0u8; 8 + 64];
+        b[8..12].copy_from_slice(&64u32.to_le_bytes());
+        b[16..24].copy_from_slice(&record.to_le_bytes());
+        b[48..52].copy_from_slice(&(reason | USN_REASON_CLOSE).to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn a_permission_change_in_the_journal_is_checked_again() {
+        let s = Scratch::new("usn");
+        let v = viewer("usn");
+        let may = || v.lists('J', 901, &|| s.0.to_str().unwrap().to_string());
+        assert!(may());
+        deny_read(&s.0);
+        parse_records('J', &journal(901, 0x1), None); // its data changed: the answer stands
+        assert!(may());
+        parse_records('J', &journal(901, 0x800), None); // USN_REASON_SECURITY_CHANGE
+        assert!(!may());
+    }
 }
