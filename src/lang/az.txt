@@ -458,6 +458,3 @@ pill.removed={what} {dir} qovluğundan silindi
 pill.renamed_back=Adı yenidən {what} edildi
 pill.renamed=Adı {what} olaraq dəyişdirildi
 menu.pills=Geri al və təkrarla bildirişləri
-menu.checksum=Yoxlama cəmini kopyala
-status.hashing={alg} hesablanır…
-status.hash_copied={alg} kopyalandı

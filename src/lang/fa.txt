@@ -458,6 +458,3 @@ pill.removed={what} از {dir} حذف شد
 pill.renamed_back=نام دوباره به {what} برگشت
 pill.renamed=نام به {what} تغییر کرد
 menu.pills=اعلان‌های واگرد و ازنو
-menu.checksum=کپی چک‌سام
-status.hashing=در حال محاسبه {alg}…
-status.hash_copied={alg} کپی شد

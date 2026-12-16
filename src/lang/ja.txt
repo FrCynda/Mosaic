@@ -457,6 +457,3 @@ pill.removed={what} を {dir} から削除しました
 pill.renamed_back=名前を {what} に戻しました
 pill.renamed=名前を {what} に変更しました
 menu.pills=元に戻す・やり直しの通知
-menu.checksum=チェックサムをコピー
-status.hashing={alg} を計算中…
-status.hash_copied={alg} をコピーしました

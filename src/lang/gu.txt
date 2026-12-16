@@ -458,6 +458,3 @@ pill.removed={what} {dir} માંથી દૂર કરાયું
 pill.renamed_back=નામ પાછું {what} કરાયું
 pill.renamed=નામ બદલીને {what} કરાયું
 menu.pills=પૂર્વવત્ અને ફરી કરોની સૂચનાઓ
-menu.checksum=ચેકસમ કૉપિ કરો
-status.hashing={alg} ગણાય છે…
-status.hash_copied={alg} કૉપિ થયું

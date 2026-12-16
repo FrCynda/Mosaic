@@ -458,6 +458,3 @@ pill.removed={what} poistettiin kansiosta {dir}
 pill.renamed_back=Nimi palautettiin: {what}
 pill.renamed=Nimeksi vaihdettiin {what}
 menu.pills=Kumoamis- ja uudelleentekoilmoitukset
-menu.checksum=Kopioi tarkistussumma
-status.hashing=Lasketaan {alg}…
-status.hash_copied={alg} kopioitu

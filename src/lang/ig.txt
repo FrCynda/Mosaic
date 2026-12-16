@@ -457,6 +457,3 @@ pill.removed=Ewepụrụ {what} na {dir}
 pill.renamed_back=Eweghachiri aha ka ọ bụrụ {what}
 pill.renamed=Agbanwere aha ka ọ bụrụ {what}
 menu.pills=Ọkwa maka ịgbanwe na ime ọzọ
-menu.checksum=Detuo checksum
-status.hashing=Na-agbakọ {alg}…
-status.hash_copied=Edetuola {alg}

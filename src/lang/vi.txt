@@ -457,6 +457,3 @@ pill.removed=Đã xóa {what} khỏi {dir}
 pill.renamed_back=Đã đổi tên lại thành {what}
 pill.renamed=Đã đổi tên thành {what}
 menu.pills=Thông báo hoàn tác và làm lại
-menu.checksum=Sao chép tổng kiểm tra
-status.hashing=Đang tính {alg}…
-status.hash_copied=Đã sao chép {alg}

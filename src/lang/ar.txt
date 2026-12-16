@@ -462,6 +462,3 @@ pill.removed=أُزيل {what} من {dir}
 pill.renamed_back=أُعيدت التسمية إلى {what}
 pill.renamed=أُعيدت التسمية إلى {what}
 menu.pills=إشعارات التراجع والإعادة
-menu.checksum=نسخ المجموع الاختباري
-status.hashing=جارٍ حساب {alg}…
-status.hash_copied=تم نسخ {alg}

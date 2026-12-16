@@ -462,6 +462,3 @@ pill.removed={what} removed from {dir}
 pill.renamed_back=Renamed back to {what}
 pill.renamed=Renamed to {what}
 menu.pills=Undo and redo notices
-menu.checksum=Copy checksum
-status.hashing=Calculating {alg}…
-status.hash_copied={alg} copied

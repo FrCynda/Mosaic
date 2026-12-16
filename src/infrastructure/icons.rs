@@ -190,10 +190,10 @@ pub unsafe fn icon_rgba(hicon: *mut c_void) -> Option<(Vec<u8>, u32, u32)> {
 }
 
 /// PNG of straight-alpha RGBA. Shell icons all come through here: a small one padded out to a big square is
-/// first scaled up to fill it (`fill_square`).
+/// cut back to its own size first (`own_size`).
 pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let filled = (width == height).then(|| fill_square(rgba, width as usize)).flatten();
-    let rgba = filled.as_deref().unwrap_or(rgba);
+    let cut = (width == height).then(|| own_size(rgba, width as usize)).flatten();
+    let (rgba, width, height) = cut.as_ref().map_or((rgba, width, height), |(px, s)| (&px[..], *s as u32, *s as u32));
     let mut out = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut out, width, height);
@@ -207,9 +207,9 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
 
 /// The shell hands over an icon with no image as big as asked for padded out to the size asked (the jumbo list
 /// in the square's top-left corner, `IShellItemImageFactory` in its middle): a 48 px .ahk icon was a speck in a
-/// 256 px tile. That icon cut out and scaled up to fill the `n`×`n` square, as Explorer draws it; `None` when
-/// `rgba` isn't such a square.
-fn fill_square(rgba: &[u8], n: usize) -> Option<Vec<u8>> {
+/// 256 px tile. That icon cut out at its own size (`s`×`s`), which the list draws centred and never enlarged, as
+/// Explorer does: crisp. `None` when `rgba` (`n`×`n`) isn't such a square.
+fn own_size(rgba: &[u8], n: usize) -> Option<(Vec<u8>, usize)> {
     if rgba.len() != n * n * 4 {
         return None;
     }
@@ -231,37 +231,13 @@ fn fill_square(rgba: &[u8], n: usize) -> Option<Vec<u8>> {
         let c = (n - s) / 2;
         if fits(all, 0, s) { Some((s, 0)) } else { fits(inner, c, s).then_some((s, c)) }
     })?;
-    let (ox, oy) = (o, o);
-    // bilinear, on premultiplied colour (no dark fringe where it meets the transparent edge)
-    let at = |x: usize, y: usize| {
-        let p = &rgba[((oy + y) * n + ox + x) * 4..][..4];
-        let a = p[3] as f32 / 255.0;
-        [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, p[3] as f32]
-    };
-    let k = s as f32 / n as f32;
-    let mut out = vec![0u8; n * n * 4];
-    for y in 0..n {
-        let fy = ((y as f32 + 0.5) * k - 0.5).clamp(0.0, (s - 1) as f32);
-        let (iy, ty) = (fy as usize, fy.fract());
-        for x in 0..n {
-            let fx = ((x as f32 + 0.5) * k - 0.5).clamp(0.0, (s - 1) as f32);
-            let (ix, tx) = (fx as usize, fx.fract());
-            let (jx, jy) = ((ix + 1).min(s - 1), (iy + 1).min(s - 1));
-            let (a, b, c, d) = (at(ix, iy), at(jx, iy), at(ix, jy), at(jx, jy));
-            let v: [f32; 4] = std::array::from_fn(|i| (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + d[i] * tx) * ty);
-            if v[3] >= 0.5 {
-                let m = 255.0 / v[3];
-                out[(y * n + x) * 4..][..4].copy_from_slice(&[(v[0] * m).round().min(255.0) as u8, (v[1] * m).round().min(255.0) as u8, (v[2] * m).round().min(255.0) as u8, v[3].round() as u8]);
-            }
-        }
-    }
-    Some(out)
+    Some(((o..o + s).flat_map(|y| rgba[(y * n + o) * 4..(y * n + o + s) * 4].iter().copied()).collect(), s))
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn fill_square_scales_up_a_padded_small_icon_and_leaves_a_full_one() {
+    fn own_size_cuts_out_a_padded_small_icon_and_leaves_a_full_one() {
         let n = 256;
         let mut px = vec![0u8; n * n * 4];
         // a 48 px opaque red square in the middle, as IShellItemImageFactory pads one
@@ -270,15 +246,15 @@ mod tests {
                 px[(y * n + x) * 4..][..4].copy_from_slice(&[255, 0, 0, 255]);
             }
         }
-        let out = super::fill_square(&px, n).unwrap();
-        assert_eq!(&out[..4], &[255, 0, 0, 255]); // the corner is the icon's now
-        assert_eq!(&out[(n * n - 1) * 4..], &[255, 0, 0, 255]);
+        let (out, s) = super::own_size(&px, n).unwrap();
+        assert_eq!((s, out.len()), (48, 48 * 48 * 4));
+        assert!(out.chunks_exact(4).all(|p| p == [255, 0, 0, 255]));
         // in the top-left corner, as the jumbo image list puts one
         let mut px = vec![0u8; n * n * 4];
         px[(5 * n + 5) * 4..][..4].copy_from_slice(&[0, 0, 255, 255]);
-        assert!(super::fill_square(&px, n).is_some());
+        assert_eq!(super::own_size(&px, n).unwrap().1, 16);
         // an icon that already fills its square, or an empty one, is left alone
-        assert!(super::fill_square(&vec![255u8; n * n * 4], n).is_none());
-        assert!(super::fill_square(&vec![0u8; n * n * 4], n).is_none());
+        assert!(super::own_size(&vec![255u8; n * n * 4], n).is_none());
+        assert!(super::own_size(&vec![0u8; n * n * 4], n).is_none());
     }
 }

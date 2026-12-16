@@ -458,6 +458,3 @@ pill.removed={what} fjarlægt úr {dir}
 pill.renamed_back=Endurnefnt aftur í {what}
 pill.renamed=Endurnefnt í {what}
 menu.pills=Tilkynningar um afturkalla og endurgera
-menu.checksum=Afrita gátsummu
-status.hashing=Reikna {alg}…
-status.hash_copied={alg} afritað

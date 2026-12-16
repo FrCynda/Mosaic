@@ -460,6 +460,3 @@ pill.removed={what}: видалено з {dir}
 pill.renamed_back=Повернуто назву {what}
 pill.renamed=Перейменовано на {what}
 menu.pills=Сповіщення про скасування й повтор
-menu.checksum=Копіювати контрольну суму
-status.hashing=Обчислення {alg}…
-status.hash_copied={alg} скопійовано

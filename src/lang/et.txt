@@ -458,6 +458,3 @@ pill.removed={what} eemaldati kaustast {dir}
 pill.renamed_back=Nimi muudeti tagasi: {what}
 pill.renamed=Nimeks muudeti {what}
 menu.pills=Tagasivõtmise ja uuestitegemise teated
-menu.checksum=Kopeeri kontrollsumma
-status.hashing=Arvutan {alg}…
-status.hash_copied={alg} kopeeritud

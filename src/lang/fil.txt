@@ -457,6 +457,3 @@ pill.removed=Inalis ang {what} mula sa {dir}
 pill.renamed_back=Ibinalik ang pangalan sa {what}
 pill.renamed=Pinalitan ang pangalan ng {what}
 menu.pills=Mga abiso ng undo at redo
-menu.checksum=Kopyahin ang checksum
-status.hashing=Kinakalkula ang {alg}…
-status.hash_copied=Nakopya ang {alg}

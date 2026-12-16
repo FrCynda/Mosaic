@@ -458,6 +458,3 @@ pill.removed=Το {what} καταργήθηκε από το {dir}
 pill.renamed_back=Μετονομάστηκε ξανά σε {what}
 pill.renamed=Μετονομάστηκε σε {what}
 menu.pills=Ειδοποιήσεις αναίρεσης και επανάληψης
-menu.checksum=Αντιγραφή αθροίσματος ελέγχου
-status.hashing=Υπολογισμός {alg}…
-status.hash_copied=Το {alg} αντιγράφηκε

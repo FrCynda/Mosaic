@@ -458,6 +458,3 @@ pill.removed={what} verwijderd uit {dir}
 pill.renamed_back=Naam teruggezet naar {what}
 pill.renamed=Naam gewijzigd in {what}
 menu.pills=Meldingen bij ongedaan maken en opnieuw
-menu.checksum=Controlesom kopiëren
-status.hashing={alg} berekenen…
-status.hash_copied={alg} gekopieerd

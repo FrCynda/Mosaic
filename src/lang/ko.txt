@@ -457,6 +457,3 @@ pill.removed={dir}에서 {what}을(를) 제거했습니다
 pill.renamed_back=이름을 {what}(으)로 되돌렸습니다
 pill.renamed=이름을 {what}(으)로 바꿨습니다
 menu.pills=실행 취소 및 다시 실행 알림
-menu.checksum=체크섬 복사
-status.hashing={alg} 계산 중…
-status.hash_copied={alg} 복사됨

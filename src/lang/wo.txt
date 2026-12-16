@@ -457,6 +457,3 @@ pill.removed={what} far nañu ko ci {dir}
 pill.renamed_back=Tur bi delloo nañu ko {what}
 pill.renamed=Soppi nañu tur bi mu nekk {what}
 menu.pills=Yëgle yu dindi ak def ko ci kanam
-menu.checksum=Duppi checksum
-status.hashing=Mi ngi waññ {alg}…
-status.hash_copied={alg} duppi nañu ko

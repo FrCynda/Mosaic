@@ -459,6 +459,3 @@ pill.removed={what} a fost eliminat din {dir}
 pill.renamed_back=Redenumit înapoi în {what}
 pill.renamed=Redenumit în {what}
 menu.pills=Notificări pentru anulare și refacere
-menu.checksum=Copiază suma de control
-status.hashing=Se calculează {alg}…
-status.hash_copied={alg} copiat

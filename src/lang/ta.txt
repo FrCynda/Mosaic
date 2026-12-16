@@ -458,6 +458,3 @@ pill.removed={what} {dir}-இலிருந்து அகற்றப்ப�
 pill.renamed_back=பெயர் மீண்டும் {what} ஆக மாற்றப்பட்டது
 pill.renamed=பெயர் {what} ஆக மாற்றப்பட்டது
 menu.pills=செயல்தவிர் மற்றும் மீண்டும்செய் அறிவிப்புகள்
-menu.checksum=செக்சம் நகலெடு
-status.hashing={alg} கணக்கிடப்படுகிறது…
-status.hash_copied={alg} நகலெடுக்கப்பட்டது

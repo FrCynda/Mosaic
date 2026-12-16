@@ -457,6 +457,3 @@ pill.removed={what} dialih keluar dari {dir}
 pill.renamed_back=Nama ditukar semula kepada {what}
 pill.renamed=Nama ditukar kepada {what}
 menu.pills=Notis buat asal dan buat semula
-menu.checksum=Salin checksum
-status.hashing=Mengira {alg}…
-status.hash_copied={alg} disalin

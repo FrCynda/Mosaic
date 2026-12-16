@@ -457,6 +457,3 @@ pill.removed=A ti yọ {what} kúrò ní {dir}
 pill.renamed_back=A ti dá orúkọ padà sí {what}
 pill.renamed=A ti yí orúkọ padà sí {what}
 menu.pills=Àwọn ìkéde ìyípadà àti àtúnṣe
-menu.checksum=Da checksum kọ
-status.hashing=Ń ṣe ìṣirò {alg}…
-status.hash_copied=A ti da {alg} kọ

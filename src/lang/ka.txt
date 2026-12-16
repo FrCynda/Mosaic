@@ -458,6 +458,3 @@ pill.removed={what} წაიშალა {dir}-დან
 pill.renamed_back=სახელი დაბრუნდა: {what}
 pill.renamed=სახელი შეიცვალა: {what}
 menu.pills=გაუქმებისა და გამეორების შეტყობინებები
-menu.checksum=საკონტროლო ჯამის კოპირება
-status.hashing={alg}-ის გამოთვლა…
-status.hash_copied={alg} დაკოპირდა

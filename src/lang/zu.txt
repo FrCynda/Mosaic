@@ -458,6 +458,3 @@ pill.removed=I-{what} isusiwe ku-{dir}
 pill.renamed_back=Igama libuyiselwe ku-{what}
 pill.renamed=Igama lishintshelwe ku-{what}
 menu.pills=Izaziso zokuhlehlisa nokwenza futhi
-menu.checksum=Kopisha i-checksum
-status.hashing=Kubalwa i-{alg}…
-status.hash_copied=I-{alg} ikopishiwe

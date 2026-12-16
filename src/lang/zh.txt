@@ -457,6 +457,3 @@ pill.removed=已从 {dir} 删除 {what}
 pill.renamed_back=已将名称改回 {what}
 pill.renamed=已重命名为 {what}
 menu.pills=撤销和恢复通知
-menu.checksum=复制校验和
-status.hashing=正在计算 {alg}…
-status.hash_copied=已复制 {alg}

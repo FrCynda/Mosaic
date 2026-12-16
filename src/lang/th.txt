@@ -457,6 +457,3 @@ pill.removed=ลบ {what} ออกจาก {dir} แล้ว
 pill.renamed_back=เปลี่ยนชื่อกลับเป็น {what} แล้ว
 pill.renamed=เปลี่ยนชื่อเป็น {what} แล้ว
 menu.pills=การแจ้งเตือนเลิกทำและทำซ้ำ
-menu.checksum=คัดลอกเช็กซัม
-status.hashing=กำลังคำนวณ {alg}…
-status.hash_copied=คัดลอก {alg} แล้ว

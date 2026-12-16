@@ -458,6 +458,3 @@ pill.removed=An cire {what} daga {dir}
 pill.renamed_back=An mayar da suna zuwa {what}
 pill.renamed=An sake suna zuwa {what}
 menu.pills=Sanarwar sokewa da maimaitawa
-menu.checksum=Kwafi checksum
-status.hashing=Ana ƙididdige {alg}…
-status.hash_copied=An kwafi {alg}

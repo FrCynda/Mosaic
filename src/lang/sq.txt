@@ -458,6 +458,3 @@ pill.removed={what} u hoq nga {dir}
 pill.renamed_back=U riemërtua përsëri në {what}
 pill.renamed=U riemërtua në {what}
 menu.pills=Njoftimet e zhbërjes dhe ribërjes
-menu.checksum=Kopjo shumën e kontrollit
-status.hashing=Po llogaritet {alg}…
-status.hash_copied={alg} u kopjua

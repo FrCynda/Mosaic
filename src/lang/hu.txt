@@ -458,6 +458,3 @@ pill.removed={what} eltávolítva innen: {dir}
 pill.renamed_back=Visszanevezve: {what}
 pill.renamed=Átnevezve: {what}
 menu.pills=Visszavonási és ismétlési értesítések
-menu.checksum=Ellenőrzőösszeg másolása
-status.hashing={alg} számítása…
-status.hash_copied={alg} másolva

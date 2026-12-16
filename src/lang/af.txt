@@ -458,6 +458,3 @@ pill.removed={what} uit {dir} verwyder
 pill.renamed_back=Teruggenoem na {what}
 pill.renamed=Hernoem na {what}
 menu.pills=Kennisgewings vir ontdoen en herdoen
-menu.checksum=Kopieer kontrolesom
-status.hashing=Bereken {alg}…
-status.hash_copied={alg} gekopieer

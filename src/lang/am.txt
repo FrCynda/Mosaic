@@ -458,6 +458,3 @@ pill.removed={what} ከ{dir} ተወግዷል
 pill.renamed_back=ስሙ ወደ {what} ተመልሷል
 pill.renamed=ስሙ ወደ {what} ተቀይሯል
 menu.pills=የመቀልበስ እና የመድገም ማሳወቂያዎች
-menu.checksum=ቼክሰም ቅዳ
-status.hashing={alg} በማስላት ላይ…
-status.hash_copied={alg} ተቀድቷል

@@ -459,6 +459,3 @@ pill.removed={what} pašalinta iš {dir}
 pill.renamed_back=Grąžintas pavadinimas {what}
 pill.renamed=Pervardyta į {what}
 menu.pills=Anuliavimo ir pakartojimo pranešimai
-menu.checksum=Kopijuoti kontrolinę sumą
-status.hashing=Skaičiuojama {alg}…
-status.hash_copied={alg} nukopijuota

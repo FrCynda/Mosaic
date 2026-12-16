@@ -83,7 +83,6 @@ const WM_TAB_ICON: u32 = WM_APP + 6; // lParam: a boxed (icon source, its PNG)
 const WM_RENAME: u32 = WM_APP + 30; // to the list: rename the focused item in place (Explorer's menu asked, or a new item showed up)
 const WM_UPDATE: u32 = WM_APP + 60; // from the update check: wParam 0 the icon may need to come or go; 1 newer found, 2 up to date, 3 couldn't look (Help > Check for updates)
 const WM_RENAME_END: u32 = WM_APP + 31; // … the field (wParam) lost the focus: keep what was typed
-const WM_HASHED: u32 = WM_APP + 32; // a checksum worked out: wParam its `HASHES` index, lParam a boxed text to copy
 const T_TYPE: usize = 1;
 const T_POLL: usize = 2;
 const T_FLASH: usize = 3;
@@ -354,14 +353,9 @@ fn item_extras(dir: bool, acts: &mut Vec<Act>) -> Vec<MItem> {
     v.push(entry(t("menu.search_in"), false, Act::SearchIn, acts));
     if dir {
         v.push(entry(t("menu.find_dupes"), false, Act::Dupes, acts));
-    } else {
-        let sub = HASHES.iter().enumerate().map(|(k, a)| entry(a, false, Act::Hash(k), acts)).collect();
-        v.push(MItem { label: t("menu.checksum").into(), sub, ..Default::default() });
     }
     v
 }
-/// The checksums Copy checksum ▸ offers (`crate::hashcache::hash_hex`'s order).
-const HASHES: [&str; 4] = ["SHA-256", "SHA-1", "MD5", "CRC32"];
 
 /// What Mosaic adds to Explorer's menu on empty space (first, as Explorer has them): View ▸, Sort by ▸, Refresh.
 fn bg_extras(u: &Ui, acts: &mut Vec<Act>) -> Vec<MItem> {
@@ -1164,7 +1158,6 @@ enum Act {
     DelNow, // skip the Recycle Bin
     SearchIn,
     Dupes, // the duplicate files in a folder
-    Hash(usize), // a checksum of the selected files (`HASHES`), to the clipboard
     // on the folder on screen (`Ui::here`), or the view: no selection needed
     Paste,
     PasteLink, // shortcuts to the clipboard's files
@@ -7068,10 +7061,14 @@ impl Ui {
                             self.cl.bitmap(&ov, &r, fade);
                         }
                     }
-                    // until then, the type's jumbo icon filling the box (.pv img.ph)
+                    // until then, the type's jumbo icon filling the box (.pv img.ph); one with nothing that big (a 48 px
+                    // .ahk icon) at its own size in the middle, as Explorer draws it, not stretched into a blur
                     None => {
-                        if let Some((bmp, _, _)) = self.jumbo_pic(&tkey, tile.min(256)) {
-                            self.cl.bitmap(&bmp, &pv, fade);
+                        if let Some((bmp, w, h)) = self.jumbo_pic(&tkey, tile.min(256)) {
+                            let k = (tile as f64 / w as f64).min(tile as f64 / h as f64).min(self.scale.max(1.0));
+                            let (dw, dh) = ((w as f64 * k).round() as i32, (h as f64 * k).round() as i32);
+                            let (x, y) = (pv.left + (tile - dw) / 2, pv.top + (tile - dh) / 2);
+                            self.cl.bitmap(&bmp, &RECT { left: x, top: y, right: x + dw, bottom: y + dh }, fade);
                         }
                     }
                 }
@@ -8539,25 +8536,6 @@ unsafe fn act(a: Act) {
                 t("status.clipboard_busy").into()
             }
         }
-        Act::Hash(k) => {
-            // the files' only (a folder has none), worked out away from the window: a big file takes a while
-            let files: Vec<String> = paths.into_iter().filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file())).collect();
-            if files.is_empty() {
-                return;
-            }
-            let to = main as usize;
-            std::thread::spawn(move || {
-                let one = files.len() == 1;
-                // several: one "checksum  name" line each, as sha256sum writes them
-                let lines: Vec<String> = files.iter().filter_map(|f| {
-                    let hex = crate::hashcache::hash_hex(f, k)?;
-                    Some(if one { hex } else { format!("{hex}  {}", std::path::Path::new(f).file_name()?.to_string_lossy()) })
-                }).collect();
-                PostMessageW(to as HWND, WM_HASHED, k, Box::into_raw(Box::new(lines.join("
-"))) as isize);
-            });
-            t("status.hashing").replace("{alg}", HASHES[k])
-        }
         Act::Del | Act::DelNow => {
             let recycle = matches!(a, Act::Del);
             if !confirm(main, &t(if recycle { "confirm.recycle" } else { "confirm.delete_now" }).replace("{n}", &plural(n))) {
@@ -9401,18 +9379,6 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
         }
         dnd::WM_DROPPED => {
             dnd::dropped(l);
-            return 0;
-        }
-        WM_HASHED => {
-            let text = *Box::from_raw(l as *mut String);
-            let msg = if text.is_empty() {
-                t("status.failed").replace("{e}", HASHES[wp])
-            } else if clip_text(h, &text) {
-                t("status.hash_copied").replace("{alg}", HASHES[wp])
-            } else {
-                t("status.clipboard_busy").into()
-            };
-            with(|u| u.flash(msg));
             return 0;
         }
         WM_CLOSE => {

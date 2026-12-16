@@ -425,6 +425,3 @@ pill.removed={what} aus {dir} entfernt
 pill.renamed_back=Zurück umbenannt in {what}
 pill.renamed=Umbenannt in {what}
 menu.pills=Hinweise zu Rückgängig und Wiederholen
-menu.checksum=Prüfsumme kopieren
-status.hashing={alg} wird berechnet…
-status.hash_copied={alg} kopiert

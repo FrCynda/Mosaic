@@ -458,6 +458,3 @@ pill.removed={what} {dir} jildidan olib tashlandi
 pill.renamed_back=Nomi yana {what} qilindi
 pill.renamed=Nomi {what} deb oʻzgartirildi
 menu.pills=Bekor qilish va qaytarish bildirishnomalari
-menu.checksum=Nazorat yigʻindisini nusxalash
-status.hashing={alg} hisoblanmoqda…
-status.hash_copied={alg} nusxalandi

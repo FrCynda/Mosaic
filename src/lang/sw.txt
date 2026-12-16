@@ -458,6 +458,3 @@ pill.removed={what} imeondolewa kutoka {dir}
 pill.renamed_back=Jina limerejeshwa kuwa {what}
 pill.renamed=Jina limebadilishwa kuwa {what}
 menu.pills=Arifa za kutendua na kurudia
-menu.checksum=Nakili checksum
-status.hashing=Inakokotoa {alg}…
-status.hash_copied={alg} imenakiliwa

@@ -458,6 +458,3 @@ pill.removed={what} s'ha suprimit de {dir}
 pill.renamed_back=S'ha tornat a anomenar {what}
 pill.renamed=S'ha canviat el nom a {what}
 menu.pills=Avisos de desfer i refer
-menu.checksum=Copia la suma de verificació
-status.hashing=S'està calculant {alg}…
-status.hash_copied=S'ha copiat {alg}

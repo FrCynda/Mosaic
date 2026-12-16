@@ -458,6 +458,3 @@ pill.removed={what}, {dir} klasöründen kaldırıldı
 pill.renamed_back=Adı yeniden {what} yapıldı
 pill.renamed=Adı {what} olarak değiştirildi
 menu.pills=Geri alma ve yineleme bildirimleri
-menu.checksum=Sağlama toplamını kopyala
-status.hashing={alg} hesaplanıyor…
-status.hash_copied={alg} kopyalandı

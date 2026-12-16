@@ -459,6 +459,3 @@ pill.removed={what} noņemts no {dir}
 pill.renamed_back=Atjaunots nosaukums {what}
 pill.renamed=Pārdēvēts par {what}
 menu.pills=Atsaukšanas un atkārtošanas paziņojumi
-menu.checksum=Kopēt kontrolsummu
-status.hashing=Aprēķina {alg}…
-status.hash_copied={alg} nokopēts

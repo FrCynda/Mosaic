@@ -458,6 +458,3 @@ pill.removed={what} {dir} karpetatik kendu da
 pill.renamed_back=Izena berriro {what} da
 pill.renamed=Izena {what} da orain
 menu.pills=Desegin eta berregin jakinarazpenak
-menu.checksum=Kopiatu kontrol-batura
-status.hashing={alg} kalkulatzen…
-status.hash_copied={alg} kopiatuta

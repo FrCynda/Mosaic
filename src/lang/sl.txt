@@ -460,6 +460,3 @@ pill.removed={what} odstranjeno iz {dir}
 pill.renamed_back=Preimenovano nazaj v {what}
 pill.renamed=Preimenovano v {what}
 menu.pills=Obvestila o razveljavitvi in uveljavitvi
-menu.checksum=Kopiraj kontrolno vsoto
-status.hashing=Računanje {alg}…
-status.hash_copied={alg} kopirano

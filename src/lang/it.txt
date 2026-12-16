@@ -458,6 +458,3 @@ pill.removed={what} rimosso da {dir}
 pill.renamed_back=Rinominato di nuovo in {what}
 pill.renamed=Rinominato in {what}
 menu.pills=Avvisi di annullamento e ripristino
-menu.checksum=Copia checksum
-status.hashing=Calcolo di {alg}…
-status.hash_copied={alg} copiato

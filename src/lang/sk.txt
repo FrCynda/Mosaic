@@ -459,6 +459,3 @@ pill.removed={what} odstránené z {dir}
 pill.renamed_back=Premenované späť na {what}
 pill.renamed=Premenované na {what}
 menu.pills=Oznámenia o späť a znova
-menu.checksum=Kopírovať kontrolný súčet
-status.hashing=Výpočet {alg}…
-status.hash_copied={alg} skopírované

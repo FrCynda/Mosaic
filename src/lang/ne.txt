@@ -458,6 +458,3 @@ pill.removed={what} {dir} बाट हटाइयो
 pill.renamed_back=नाम फेरि {what} गरियो
 pill.renamed=नाम बदलेर {what} गरियो
 menu.pills=अन्डू र रिडू सूचनाहरू
-menu.checksum=चेकसम प्रतिलिपि गर्नुहोस्
-status.hashing={alg} गणना हुँदैछ…
-status.hash_copied={alg} प्रतिलिपि भयो

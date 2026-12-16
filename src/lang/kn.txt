@@ -458,6 +458,3 @@ pill.removed={what} ಅನ್ನು {dir} ನಿಂದ ತೆಗೆದುಹಾ�
 pill.renamed_back=ಹೆಸರನ್ನು ಮತ್ತೆ {what} ಎಂದು ಮಾಡಲಾಗಿದೆ
 pill.renamed=ಹೆಸರನ್ನು {what} ಎಂದು ಬದಲಿಸಲಾಗಿದೆ
 menu.pills=ರದ್ದುಮಾಡು ಮತ್ತು ಮತ್ತೆಮಾಡು ಸೂಚನೆಗಳು
-menu.checksum=ಚೆಕ್‌ಸಮ್ ನಕಲಿಸಿ
-status.hashing={alg} ಲೆಕ್ಕಹಾಕಲಾಗುತ್ತಿದೆ…
-status.hash_copied={alg} ನಕಲಿಸಲಾಗಿದೆ

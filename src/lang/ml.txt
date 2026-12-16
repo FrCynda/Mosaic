@@ -458,6 +458,3 @@ pill.removed={what} {dir}-ൽ നിന്ന് നീക്കം ചെയ്
 pill.renamed_back=പേര് വീണ്ടും {what} ആക്കി
 pill.renamed=പേര് {what} എന്നാക്കി
 menu.pills=പഴയപടിയാക്കൽ, വീണ്ടും ചെയ്യൽ അറിയിപ്പുകൾ
-menu.checksum=ചെക്ക്സം പകർത്തുക
-status.hashing={alg} കണക്കാക്കുന്നു…
-status.hash_copied={alg} പകർത്തി

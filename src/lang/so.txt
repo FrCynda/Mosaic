@@ -458,6 +458,3 @@ pill.removed={what} waa laga saaray {dir}
 pill.renamed_back=Magaca dib loogu celiyay {what}
 pill.renamed=Magaca loo beddelay {what}
 menu.pills=Ogeysiisyada ka noqoshada iyo dib u samaynta
-menu.checksum=Koobi checksum
-status.hashing={alg} ayaa la xisaabinayaa…
-status.hash_copied={alg} waa la koobiyeeyay

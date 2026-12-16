@@ -458,6 +458,3 @@ pill.removed={what} {dir} irraa haqameera
 pill.renamed_back=Maqaan gara {what} deebi'eera
 pill.renamed=Maqaan gara {what} jijjiirameera
 menu.pills=Beeksisa deebisuu fi irra deebi'uu
-menu.checksum=Checksum garagalchisi
-status.hashing={alg} herregamaa jira…
-status.hash_copied={alg} garagalfameera

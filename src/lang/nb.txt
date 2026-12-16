@@ -458,6 +458,3 @@ pill.removed={what} fjernet fra {dir}
 pill.renamed_back=Gitt nytt navn tilbake til {what}
 pill.renamed=Gitt nytt navn: {what}
 menu.pills=Varsler om angre og gjør om
-menu.checksum=Kopier kontrollsum
-status.hashing=Beregner {alg}…
-status.hash_copied={alg} kopiert
