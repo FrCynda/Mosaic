@@ -23,8 +23,8 @@ use super::{key_down, mix, png_pixels, put, put_mid, shell, t, t_plural, theme, 
 
 // ---- what was done ---------------------------------------------------------------------------------------------
 
-/// A file operation done here, as Ctrl+Z or History reverses it. ponytail: no redo (Ctrl+Y).
-#[derive(serde::Serialize, serde::Deserialize)]
+/// A file operation done here, as Ctrl+Z or History reverses it, and Ctrl+Y does again.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) enum Undo {
     Renamed(String, String),       // (now, was)
     Recycled(Vec<String>),         // where they were
@@ -49,7 +49,14 @@ fn set_history(h: &[(i64, Undo)]) {
     dlg(|d| d.reload());
 }
 
+// what was undone in this window, newest last: Ctrl+Y does it again; anything newly done clears it, as in Explorer
+thread_local!(static REDO: RefCell<Vec<Undo>> = const { RefCell::new(Vec::new()) });
+
 pub(super) fn did(u: Undo) {
+    REDO.with(|r| r.borrow_mut().clear());
+    noted(u);
+}
+fn noted(u: Undo) {
     let mut h = history();
     h.push((chrono::Local::now().timestamp(), u));
     if h.len() > KEEP {
@@ -75,6 +82,7 @@ pub(super) unsafe fn undo_at(k: Option<usize>) -> bool {
     };
     let op = h.remove(k).1;
     set_history(&h);
+    let again = op.clone();
     let ok = match op {
         Undo::Renamed(now, was) => {
             super::preview::release(std::slice::from_ref(&now));
@@ -100,11 +108,92 @@ pub(super) unsafe fn undo_at(k: Option<usize>) -> bool {
             !back.is_empty() && fileops::move_many(&back).is_ok()
         }
     };
+    let said = told(true, &again);
+    if ok {
+        REDO.with(|r| r.borrow_mut().push(again));
+    }
     super::with(|u| {
-        u.flash(t(if ok { "status.undone" } else { "status.nothing_undo" }).into());
+        match ok {
+            true => u.pill(said.0, said.1),
+            false => u.flash(t("status.nothing_undo").into()),
+        }
         u.relist_soon();
     });
     ok
+}
+
+/// Ctrl+Y: the last thing undone here done again, as far as the files still allow, and back in the history.
+pub(super) unsafe fn redo() {
+    use crate::infrastructure::fileops;
+    let gone = |p: &String| !fileops::exact(p).exists();
+    let Some(op) = REDO.with(|r| r.borrow_mut().pop()) else {
+        super::with(|u| u.flash(t("status.nothing_redo").into()));
+        return;
+    };
+    let ok = match &op {
+        Undo::Renamed(now, was) => {
+            super::preview::release(std::slice::from_ref(was));
+            !gone(was) && (gone(now) || now.to_lowercase() == was.to_lowercase()) && std::fs::rename(fileops::exact(was), fileops::exact(now)).is_ok()
+        }
+        Undo::Recycled(paths) => {
+            let there: Vec<String> = paths.iter().filter(|p| !gone(p)).cloned().collect();
+            super::preview::release(&there);
+            !there.is_empty() && fileops::delete_many(&there, true).is_ok()
+        }
+        // undone to the Recycle Bin: back from it
+        Undo::Made(paths) => fileops::restore(paths) > 0,
+        Undo::Copied(pairs) => fileops::restore(&pairs.iter().map(|p| p.0.clone()).collect::<Vec<_>>()) > 0,
+        Undo::Moved(pairs) => {
+            let again: Vec<(String, String)> = pairs.iter().filter(|(now, was)| !gone(was) && gone(now)).map(|(now, was)| (was.clone(), now.clone())).collect();
+            super::preview::release(&again.iter().map(|a| a.0.clone()).collect::<Vec<_>>());
+            !again.is_empty() && fileops::move_many(&again).is_ok()
+        }
+    };
+    let said = told(false, &op);
+    if ok {
+        noted(op);
+    }
+    super::with(|u| {
+        match ok {
+            true => u.pill(said.0, said.1),
+            false => u.flash(t("status.nothing_redo").into()),
+        }
+        u.relist_soon();
+    });
+}
+
+/// The undo pill's words for `u` undone (else redone), and its kind's colour: "report.pdf moved back to Desktop",
+/// "240 items moved back to Desktop" for many at once (named by the first one's folder).
+fn told(undone: bool, u: &Undo) -> (String, u32) {
+    let file = |p: &str| std::path::Path::new(p).file_name().map_or(p.to_string(), |n| n.to_string_lossy().into_owned());
+    // a folder by its name (a drive by its letter), long names cut short
+    let cut = |s: String| if s.chars().count() > 40 { s.chars().take(39).collect::<String>() + "\u{2026}" } else { s };
+    let dir = |p: &str| cut(std::path::Path::new(p).parent().map_or(String::new(), |d| d.file_name().map_or(d.to_string_lossy().trim_end_matches('\\').to_string(), |n| n.to_string_lossy().into_owned())));
+    let what = |v: &[&String]| if v.len() == 1 { cut(file(v[0])) } else { t_plural("item", v.len() as i64) };
+    let say = |key: &str, what: &str, at: &str| t(key).replace("{what}", what).replace("{dir}", at);
+    let s = match u {
+        Undo::Moved(pairs) | Undo::Copied(pairs) => {
+            let (now, was): (Vec<&String>, Vec<&String>) = pairs.iter().map(|m| (&m.0, &m.1)).unzip();
+            let w = what(&now);
+            match (matches!(u, Undo::Moved(_)), undone) {
+                (true, true) => say("pill.moved_back", &w, &dir(was[0])),
+                (true, false) => say("pill.moved", &w, &dir(now[0])),
+                (false, true) => say(if now.len() == 1 { "pill.copy_removed" } else { "pill.copies_removed" }, &w, &dir(now[0])),
+                (false, false) => say("pill.copied", &w, &dir(now[0])),
+            }
+        }
+        Undo::Recycled(v) | Undo::Made(v) => {
+            let v: Vec<&String> = v.iter().collect();
+            let (w, at) = (what(&v), dir(v[0]));
+            match (matches!(u, Undo::Recycled(_)), undone) {
+                (true, true) | (false, false) => say("pill.restored", &w, &at),
+                (true, false) => say("pill.recycled", &w, &at),
+                (false, true) => say("pill.removed", &w, &at),
+            }
+        }
+        Undo::Renamed(now, was) => say(if undone { "pill.renamed_back" } else { "pill.renamed" }, &cut(file(if undone { was } else { now })), ""),
+    };
+    (s, op(0, 0, u).kind.color())
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -157,7 +246,7 @@ fn op(at: usize, ts: i64, u: &Undo) -> Op {
     let what = |v: &[&String]| if v.len() == 1 { name(v[0]) } else { t_plural("item", v.len() as i64) };
     let first = |v: &[&String]| v.first().map_or(String::new(), |s| s.to_string());
     let (kind, title, detail, now) = match u {
-        Undo::Renamed(now, was) => (Kind::Renamed, name(now), format!("{} \u{2192} {}   \u{00b7}   {}", name(was), name(now), dir(now)), now.clone()),
+        Undo::Renamed(now, was) => (Kind::Renamed, name(now), format!("{} \u{2192} {}   -   {}", name(was), name(now), dir(now)), now.clone()),
         Undo::Recycled(v) | Undo::Made(v) => {
             let v: Vec<&String> = v.iter().collect();
             let kind = if matches!(u, Undo::Made(_)) { Kind::Added } else { Kind::Deleted };
@@ -189,7 +278,7 @@ fn ops() -> Vec<Op> {
 
 /// The sidebar's rows: the last `n` operations, as (label, where the item is now, its place in the history).
 pub(super) fn latest(n: usize) -> Vec<(String, String, usize)> {
-    ops().into_iter().take(n).map(|o| (format!("{}  \u{00b7}  {}", o.kind.verb(), o.title), if o.gone { String::new() } else { o.path }, o.at)).collect()
+    ops().into_iter().take(n).map(|o| (format!("{}  -  {}", o.kind.verb(), o.title), if o.gone { String::new() } else { o.path }, o.at)).collect()
 }
 
 fn local(ts: i64) -> Option<chrono::DateTime<chrono::Local>> {

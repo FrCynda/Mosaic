@@ -26,6 +26,7 @@ enum Spot {
     Run(String), // a program or script in a pane: run with the files
     Mark, // the sidebar's Bookmarks: bookmarked, never moved into one
     Shell(String, IDropTarget), // a .zip, a shortcut…: the shell's own target for it takes the drop
+    Crumb(usize, String), // a part of the address's path: into that folder
 }
 pub(super) struct Dropped {
     files: Vec<String>,
@@ -186,6 +187,9 @@ impl Ui {
         let mut p = POINT { x: pt.x, y: pt.y };
         unsafe { ScreenToClient(self.main, &mut p) };
         let (x, y) = (p.x, p.y);
+        if let Some((k, _, d, _)) = self.crumb_at(x, y).filter(|c| !c.2.is_empty() && c.2 != super::PC) {
+            return Some(Spot::Crumb(k, d));
+        }
         match self.hits.iter().find(|(r, _)| inside(r, x, y)).map(|h| h.1) {
             Some(Hit::Tab(k) | Hit::TabClose(k)) => return Some(Spot::Tab(k)),
             Some(Hit::NewTab) if files.iter().any(|f| is_dir_path(f)) => return Some(Spot::NewTab),
@@ -207,7 +211,7 @@ impl Ui {
     fn spot_dir(&self, s: &Spot) -> Option<String> {
         match s {
             Spot::Tab(k) => listed_dir(&self.focus_q(*k)),
-            Spot::Pane(_, d) | Spot::Item(_, d) => Some(d.clone()),
+            Spot::Pane(_, d) | Spot::Item(_, d) | Spot::Crumb(_, d) => Some(d.clone()),
             _ => None,
         }
     }
@@ -219,6 +223,11 @@ impl Ui {
         let spot = self.spot_at(pt, &o.files, &mut o.bound);
         if spot != o.spot {
             side::dropping(spot == Some(Spot::Mark));
+            self.crumb_hot = match &spot {
+                Some(Spot::Crumb(k, _)) => Some((*k, false)),
+                _ => None,
+            };
+            unsafe { InvalidateRect(self.main, &self.search_box, 0) };
             (o.spot, o.since, o.sprung) = (spot.clone(), Instant::now(), false);
         }
         // held over: a tab opens, a folder opens in its pane
@@ -342,6 +351,11 @@ unsafe fn describe(data: &IDataObject, say: &Option<Say>) {
 /// The drag left or dropped: its image off this window, its words cleared.
 unsafe fn done(o: Option<Over>) {
     side::dropping(false);
+    with(|u| {
+        if u.crumb_hot.take().is_some() {
+            InvalidateRect(u.main, &u.search_box, 0);
+        }
+    });
     let Some(o) = o else { return };
     if let (Some(d), Some(_)) = (&o.data, &o.said) {
         describe(d, &None);
@@ -455,6 +469,10 @@ unsafe extern "system" fn drop_in(_: *mut Target, data: *mut c_void, keys: u32, 
 pub(super) unsafe fn dropped(l: LPARAM) {
     use crate::infrastructure::fileops;
     let d = *Box::from_raw(l as *mut Dropped);
+    // dropped on from another window: this one in front, so the next key (Ctrl+Z) is ours (not a program's drop)
+    if let (false, Some(m)) = (matches!(d.spot, Spot::Run(_)), with(|u| u.main)) {
+        save::front(m);
+    }
     let dirs: Vec<String> = d.files.iter().filter(|f| is_dir_path(f)).cloned().collect();
     match d.spot {
         Spot::Mark => side::bookmark(&d.files),
@@ -469,18 +487,7 @@ pub(super) unsafe fn dropped(l: LPARAM) {
         spot => {
             let Some(Some((dest, main))) = with(|u| u.spot_dir(&spot).map(|s| (s, u.main))) else { return };
             let msg = if d.effect == DROPEFFECT_LINK {
-                let made: Vec<String> = d
-                    .files
-                    .iter()
-                    .filter_map(|f| {
-                        let name = std::path::Path::new(f).file_stem()?.to_string_lossy().into_owned();
-                        // a free name, as Explorer picks one: saving over a shortcut already there would lose it (and undo
-                        // would then delete it)
-                        let base = format!("{}\\{name} - Shortcut", dest.trim_end_matches('\\'));
-                        let lnk = (1..).map(|i| if i == 1 { format!("{base}.lnk") } else { format!("{base} ({i}).lnk") }).find(|l| !std::path::Path::new(l).exists())?;
-                        shell::make_link(f, &lnk).then_some(lnk)
-                    })
-                    .collect();
+                let made = make_links(&d.files, &dest);
                 let n = made.len();
                 if n > 0 {
                     did(Undo::Made(made));

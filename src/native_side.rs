@@ -312,6 +312,11 @@ fn drives() -> Vec<Item> {
         .collect()
 }
 
+/// The drives This PC lists, as (name, root): the address's This PC › menu.
+pub(super) fn drive_roots() -> Vec<(String, String)> {
+    drives().into_iter().map(|d| (d.label, d.target)).collect()
+}
+
 /// A drive's free and total bytes.
 fn space(root: &str) -> Option<(u64, u64)> {
     let (mut free, mut total) = (0u64, 0u64);

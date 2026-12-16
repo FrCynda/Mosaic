@@ -670,12 +670,8 @@ const DATE_H: i32 = DATE_FOOT + 32 + PAD;
 /// The search box's `prefix` filters replaced by `add` (or just gone): searched again as typed.
 fn put_filter(prefix: &str, add: Option<&str>) {
     super::with(|u| unsafe {
-        let n = GetWindowTextLengthW(u.edit);
-        let mut b = vec![0u16; n as usize + 1];
-        let got = GetWindowTextW(u.edit, b.as_mut_ptr(), n + 1);
-        let q = with_filter(&String::from_utf16_lossy(&b[..got.max(0) as usize]), prefix, add);
-        SetWindowTextW(u.edit, wz(&q).as_ptr());
-        let end = q.encode_utf16().count();
+        u.set_box(&with_filter(&u.box_q(), prefix, add));
+        let end = GetWindowTextLengthW(u.edit) as usize;
         SendMessageW(u.edit, 0x00B1, end, end as isize); // EM_SETSEL: the caret after it
     });
 }

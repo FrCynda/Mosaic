@@ -27,7 +27,7 @@ mod help;
 mod upd;
 #[path = "native_history.rs"]
 mod hist;
-use hist::{did, undo, Undo};
+use hist::{did, redo, undo, Undo};
 use tabs::*;
 
 use std::cell::RefCell;
@@ -83,12 +83,15 @@ const WM_TAB_ICON: u32 = WM_APP + 6; // lParam: a boxed (icon source, its PNG)
 const WM_RENAME: u32 = WM_APP + 30; // to the list: rename the focused item in place (Explorer's menu asked, or a new item showed up)
 const WM_UPDATE: u32 = WM_APP + 60; // from the update check: wParam 0 the icon may need to come or go; 1 newer found, 2 up to date, 3 couldn't look (Help > Check for updates)
 const WM_RENAME_END: u32 = WM_APP + 31; // … the field (wParam) lost the focus: keep what was typed
+const WM_HASHED: u32 = WM_APP + 32; // a checksum worked out: wParam its `HASHES` index, lParam a boxed text to copy
 const T_TYPE: usize = 1;
 const T_POLL: usize = 2;
 const T_FLASH: usize = 3;
 const T_THUMB: usize = 4;
 const T_PREVIEW: usize = 5;
 const T_UNCLOAK: usize = 8; // the window shown even if its first frame never came
+const T_COPIED: usize = 10; // the copy button's "Copied", taken down
+const T_PILL: usize = 11; // the undo pill starts to fade
 const T_VIEWS: usize = 9; // the folders' views written, a second after the last change (a Ctrl+wheel zoom is many)
 const T_RENAME: usize = 7; // a second, slow click on a selected item's name: rename it, unless a double-click follows
 const G: i32 = 6; // grid: gutter between a cell's edge and its clickable box
@@ -272,24 +275,43 @@ fn filters() -> [(&'static str, &'static str); 9] {
         (t("filter.video"), "video"),
     ]
 }
-fn col_defs() -> [(&'static str, &'static str); 5] {
-    [(t("col.name"), "name"), (t("col.path"), "path"), (t("col.size"), "size"), (t("col.type"), "type"), (t("col.modified"), "mtime")]
+/// The list's columns: Name, Path, then the fixed-width ones.
+const NCOL: usize = 8;
+fn col_defs() -> [(&'static str, &'static str); NCOL] {
+    [
+        (t("col.name"), "name"),
+        (t("col.path"), "path"),
+        (t("col.size"), "size"),
+        (t("col.type"), "type"),
+        (t("col.modified"), "mtime"),
+        (t("col.created"), "created"),
+        (t("col.accessed"), "accessed"),
+        (t("col.attributes"), "attributes"),
+    ]
 }
-/// Columns' default widths: Name's share of what Name and Path have together, then Size, Type, Modified (CSS px).
-const COLS_DEFAULT: (f64, [i32; 3]) = (0.7539, [71, 76, 70]);
-/// The "cols" setting ("share,size,type,modified"); the defaults if it's missing or garbled.
-fn parse_cols(s: &str) -> (f64, [i32; 3]) {
+/// Columns' default widths: Name's share of what Name and Path have together, then Size, Type, Modified, Created,
+/// Accessed, Attributes (CSS px).
+const COLS_DEFAULT: (f64, [i32; NCOL - 2]) = (0.7539, [71, 76, 70, 70, 70, 60]);
+/// Columns hidden at first (a bit each): Created, Accessed and Attributes, as in Explorer.
+const COLS_OFF: u8 = 0b1110_0000;
+/// The "cols" setting ("share,size,type,modified[,created,accessed,attributes]"); the defaults for what's missing,
+/// all of them if it's garbled.
+fn parse_cols(s: &str) -> (f64, [i32; NCOL - 2]) {
     let v: Vec<f64> = s.split(',').filter_map(|x| x.parse().ok()).collect();
-    match v[..] {
-        [f, a, b, c] if (0.05..=0.95).contains(&f) && [a, b, c].iter().all(|&x| (20.0..2000.0).contains(&x)) => (f, [a as i32, b as i32, c as i32]),
-        _ => COLS_DEFAULT,
-    }
+    let (f, ws) = match v.split_first() {
+        Some((&f, ws)) if (0.05..=0.95).contains(&f) && (ws.len() == 3 || ws.len() == NCOL - 2) && ws.iter().all(|x| (20.0..2000.0).contains(x)) => (f, ws),
+        _ => return COLS_DEFAULT,
+    };
+    let mut out = COLS_DEFAULT.1;
+    out.iter_mut().zip(ws).for_each(|(o, &w)| *o = w as i32);
+    (f, out)
 }
-/// Column widths `w` with the edge after column `k` moved `d` px: column k grows as k+1 shrinks, neither below `min`.
-fn col_resize(mut w: [i32; 5], k: usize, d: i32, min: i32) -> [i32; 5] {
-    let d = d.clamp((min - w[k]).min(0), (w[k + 1] - min).max(0));
+/// Column widths `w` with the edge between columns `k` and `j` (the next one shown) moved `d` px: k grows as j
+/// shrinks, neither below `min`.
+fn col_resize(mut w: [i32; NCOL], k: usize, j: usize, d: i32, min: i32) -> [i32; NCOL] {
+    let d = d.clamp((min - w[k]).min(0), (w[j] - min).max(0));
     w[k] += d;
-    w[k + 1] -= d;
+    w[j] -= d;
     w
 }
 /// The classic File/Edit/View/Search/Tools/Help strip above the tab row, like a conventional desktop app's.
@@ -332,9 +354,14 @@ fn item_extras(dir: bool, acts: &mut Vec<Act>) -> Vec<MItem> {
     v.push(entry(t("menu.search_in"), false, Act::SearchIn, acts));
     if dir {
         v.push(entry(t("menu.find_dupes"), false, Act::Dupes, acts));
+    } else {
+        let sub = HASHES.iter().enumerate().map(|(k, a)| entry(a, false, Act::Hash(k), acts)).collect();
+        v.push(MItem { label: t("menu.checksum").into(), sub, ..Default::default() });
     }
     v
 }
+/// The checksums Copy checksum ▸ offers (`crate::hashcache::hash_hex`'s order).
+const HASHES: [&str; 4] = ["SHA-256", "SHA-1", "MD5", "CRC32"];
 
 /// What Mosaic adds to Explorer's menu on empty space (first, as Explorer has them): View ▸, Sort by ▸, Refresh.
 fn bg_extras(u: &Ui, acts: &mut Vec<Act>) -> Vec<MItem> {
@@ -349,13 +376,19 @@ fn bg_extras(u: &Ui, acts: &mut Vec<Act>) -> Vec<MItem> {
     let mut paste = entry(t("menu.paste"), false, Act::Paste, acts);
     paste.keys = "Ctrl+V".into();
     paste.off = unsafe { windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable(15) } == 0; // CF_HDROP
+    let link = MItem { off: paste.off, ..entry(t("menu.paste_link"), false, Act::PasteLink, acts) };
+    let mut group: Vec<MItem> = col_defs().into_iter().filter(|c| GROUPS.contains(&c.1)).map(|(l, k)| entry(l, u.grouped && u.args.sort == k, Act::Group(k), acts)).collect();
+    group.push(MItem::default());
+    group.push(entry(t("group.none"), !u.grouped, Act::Group(""), acts));
     vec![
         MItem { label: t("menubar.view").into(), sub: view, ..Default::default() },
         MItem { label: t("menu.sort_by").into(), sub: sort, ..Default::default() },
+        MItem { label: t("menu.group_by").into(), sub: group, ..Default::default() },
         entry(t("menu.refresh"), false, Act::Refresh, acts),
         entry(t("menu.find_dupes"), false, Act::HereDupes, acts),
         MItem::default(),
         paste,
+        link,
     ]
 }
 
@@ -767,6 +800,9 @@ struct Row {
     size_s: Vec<u16>,
     ty: Vec<u16>,
     date: Vec<u16>,
+    created: Vec<u16>,
+    accessed: Vec<u16>,
+    attrs: Vec<u16>, // Explorer's letters: R H S A…
     hidden: bool, // drawn faded, like Explorer
     link: bool,   // .lnk/.url: Windows' shortcut arrow goes over the icon
     size: i64,
@@ -774,6 +810,7 @@ struct Row {
     sys: i32,     // system image list index of the type's icon
     own: bool,    // exe/lnk/ico/msi/scr: has its own icon, fetched by a shell helper
     tkey: String, // type key (extension, or "\0dir"): the grid's placeholder icon
+    head: bool,   // a group's heading (Group by): `name` is its label, `path` a key no file has
 }
 
 /// A picture uploaded to the list's render target, with its size in pixels.
@@ -1127,18 +1164,22 @@ enum Act {
     DelNow, // skip the Recycle Bin
     SearchIn,
     Dupes, // the duplicate files in a folder
+    Hash(usize), // a checksum of the selected files (`HASHES`), to the clipboard
     // on the folder on screen (`Ui::here`), or the view: no selection needed
     Paste,
+    PasteLink, // shortcuts to the clipboard's files
     NewFolder,
     HereProps,
     HereDupes,
     Refresh,
     SelectAll,
     Undo,
+    Redo,
     History,
     View(i32), // grid tile size, 0: the list
     Sort(&'static str),
     Desc(bool),
+    Group(&'static str), // by a column (sorted by it too); "": none
 }
 
 struct Job {
@@ -1154,6 +1195,13 @@ type Done = (u64, SearchArgs, SearchResult);
 struct Ui {
     main: HWND,
     edit: HWND,
+    scope: RefCell<String>, // the folder the search box is in (`child:"D"`), shown as its path's parts left of it
+    raw: RefCell<Option<(String, bool)>>, // the address as text in the box (`raw_box`): the query before, shown as a plain path
+    crumb_cache: RefCell<Option<((String, [i32; 4]), Vec<(RECT, RECT, String)>)>>, // `crumbs`, for its folder and box
+    crumb_hot: Option<(usize, bool)>, // the path part pointed at, or (true) the › after it
+    copied: bool, // the copy button says "Copied" for a moment (`T_COPIED`)
+    pill: Option<(String, u32, Instant)>, // what Ctrl+Z / Ctrl+Y just did, over the list's foot: its kind's colour, since when
+    crumb_press: Option<(String, Instant, bool)>, // the path part pressed (its folder): since when, still held (let go: it fades)
     list: HWND,
     pane: HWND,      // the preview pane right of the list
     show_pv: bool,   // … shown
@@ -1189,7 +1237,9 @@ struct Ui {
     fresh: bool, // the pending result is a new search: reset scroll and selection when it lands
     typing: bool,
     terms: Vec<Vec<u16>>,
-    matches: usize,
+    matches: usize, // rows: the result's items, and Group by's headings among them
+    gstarts: Vec<(usize, String)>, // Group by: where each group starts (the result's own index) and its name
+    heads: Vec<usize>,            // … the row each one's heading is on
     version: Option<u64>, // the listing's version the rows came from (`SearchResult::stamp`)
     objects: usize,
     changes: u64, // the index's change counter when the rows were fetched
@@ -1229,7 +1279,11 @@ struct Ui {
     smooth: bool, // glide on wheel / scrollbar paging, else jump
     folded: bool, // the status bar's buttons folded away behind its ‹
     folder_color: bool, // folder names in the accent colour (off: plain text, like files)
+    pills: bool,        // Ctrl+Z / Ctrl+Y say what they did in a pill over the list (off: in the status bar)
+    checks: bool,       // item check boxes: on the items pointed at or selected, clicked to add or take out one
     show_ext: bool,     // file names with their extension (off: `report` for `report.pdf`, as Explorer can)
+    type_search: bool,  // typing in the list goes to the search box (off: it selects the item starting so, as Explorer)
+    grouped: bool,      // Group by: the list in groups of the column it's sorted by (when that's one of `GROUPS`)
     folder_icons: u8,   // View > Icons…: a tile of a folder of one kind of file shows 0 that kind's folder, 1 what's inside, 2 both
     folder_style: u8,   // … folders drawn 0 as Windows does, 1 as Windows 10 did, 2 so with Windows 11's coloured special folders
     link_arrow: u8,     // … the arrow on a shortcut's tile: an index into `ARROWS`
@@ -1264,8 +1318,9 @@ struct Ui {
     browse: u8, // 0: open folders in Explorer; 1: list what's directly inside (child:); 2: list everything below (descendant:)
     timestamps: bool, // index created/accessed times for dc:/da: and their sort columns (Alt+T)
     rtl: bool, // Arabic UI: columns and icon/text order mirror right-to-left (see `col_positions`)
-    colw: (f64, [i32; 3]), // the list's columns, every pane's: Name's share of Name + Path, then Size, Type, Modified (CSS px)
-    col_drag: Option<(usize, usize, i32, [i32; 5])>, // dragging the edge after column k: (pane, k, where it was pressed, the widths then)
+    colw: (f64, [i32; NCOL - 2]), // the list's columns, every pane's: Name's share of Name + Path, then the others' (CSS px)
+    col_off: u8, // … the ones hidden (a bit each; never Name)
+    col_drag: Option<(usize, usize, i32, [i32; NCOL])>, // dragging the edge after column k: (pane, k, where it was pressed, the widths then)
     col_gen: u32, // bumped as `colw` changes: the rows' laid-out text is stale
     grid: bool,
     size: i32,  // grid: tile size (CSS px), the zoom level
@@ -1347,6 +1402,8 @@ view! {
     fresh: bool,
     terms: Vec<Vec<u16>>,
     matches: usize,
+    gstarts: Vec<(usize, String)>,
+    heads: Vec<usize>,
     version: Option<u64>,
     objects: usize,
     changes: u64,
@@ -1399,8 +1456,12 @@ view! {
 }
 
 thread_local!(static UI: RefCell<Option<Ui>> = const { RefCell::new(None) });
+// what was typed in the list to find an item by name, and when last
+thread_local!(static TYPED: std::cell::Cell<Option<(String, Instant)>> = const { std::cell::Cell::new(None) });
 // the files cut to the clipboard (here or in Explorer), lowercased: drawn faded until pasted, as Explorer does
 thread_local!(static CUT: RefCell<HashSet<String>> = RefCell::new(HashSet::new()));
+// what had the keys when the window was left (WM_ACTIVATE)
+thread_local!(static LAST_FOCUS: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) });
 
 /// The clipboard changed: its cut files read again, every list redrawn if they differ.
 fn cut_changed() {
@@ -1865,6 +1926,13 @@ unsafe fn window(args: Vec<String>) {
         let mut ui = Ui {
             main,
             edit,
+            scope: RefCell::new(String::new()),
+            raw: RefCell::new(None),
+            crumb_cache: RefCell::new(None),
+            crumb_hot: None,
+            crumb_press: None,
+            copied: false,
+            pill: None,
             list,
             pane,
             show_pv: get("preview") != "0",
@@ -1901,6 +1969,8 @@ unsafe fn window(args: Vec<String>) {
             typing: false,
             terms: Vec::new(),
             matches: 0,
+            gstarts: Vec::new(),
+            heads: Vec::new(),
             version: None,
             objects: 0,
             changes: 0,
@@ -1941,6 +2011,10 @@ unsafe fn window(args: Vec<String>) {
             folded: get("folded") != "0",
             folder_color: get("folder_color") == "1",
             show_ext: get("show_ext") != "0",
+            checks: get("checks") == "1",
+            pills: get("pills") != "0",
+            type_search: get("type_search") == "1",
+            grouped: get("group") == "1",
             folder_icons: get("folder_icons").parse().map_or(2, |v: u8| v.min(2)),
             folder_style: {
                 let v = get("folder_style").parse().map_or(0, |v: u8| v.min(2));
@@ -1979,6 +2053,7 @@ unsafe fn window(args: Vec<String>) {
             timestamps: get("timestamps") == "1",
             rtl,
             colw: parse_cols(&get("cols")),
+            col_off: get("col_off").parse().map_or(COLS_OFF, |v: u8| v & !1),
             col_drag: None,
             col_gen: 0,
             grid: get("view") != "list",
@@ -2244,6 +2319,27 @@ unsafe fn dispatch(msg: &MSG) {
         ReleaseCapture();
         return;
     }
+    // a click anywhere else while the address shows as text: its parts again first (the list's clicks keep the
+    // box focused, so it isn't told it was left), then the click does what it does
+    if matches!(msg.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCLBUTTONDOWN) && with(|u| u.edit != msg.hwnd && u.raw.borrow().is_some()) == Some(true) {
+        with(|u| u.cook_box(false));
+    }
+    // a double-click in the empty search box, a folder listed: its path as text (see `raw_box`)
+    if msg.message == WM_LBUTTONDBLCLK && GetWindowTextLengthW(msg.hwnd) == 0 && with(|u| u.edit == msg.hwnd && !u.scope.borrow().is_empty()) == Some(true) {
+        with(|u| u.raw_box());
+        return;
+    }
+    if msg.message == WM_KEYDOWN && with(|u| u.edit) == Some(msg.hwnd) {
+        match msg.wParam as u16 {
+            k @ (VK_RETURN | VK_ESCAPE) if with(|u| u.cook_box(k == VK_RETURN)) == Some(true) => return,
+            // Ctrl+A, a folder listed: the path too, as text (see `raw_box`)
+            0x41 if key_down(VK_CONTROL) && with(|u| !u.scope.borrow().is_empty()) == Some(true) => {
+                with(|u| u.raw_box());
+                return;
+            }
+            _ => {}
+        }
+    }
     if msg.message == WM_KEYDOWN && matches!(msg.wParam as u16, VK_RETURN | VK_ESCAPE) && RENAMING.with(|r| r.borrow().as_ref().is_some_and(|r| r.0 == msg.hwnd)) {
         return end_rename(msg.wParam as u16 == VK_RETURN);
     }
@@ -2344,7 +2440,7 @@ fn go_place_tab(target: &str, mosaic: bool) {
     with(|u| u.new_tab_bg(&q, u.cur + 1));
 }
 
-unsafe fn toggle_preview() {
+pub(super) unsafe fn toggle_preview() {
     let on = with(|u| {
         u.show_pv = !u.show_pv;
         u.pv_key.clear();
@@ -2765,20 +2861,21 @@ unsafe fn thousands() -> Vec<u16> {
     }
 }
 
-/// Left/right edges of the Name, Path, Size, Type and Modified columns in a row `width` wide, packed left-to-right
-/// with `pad` on each side and `gap` between columns: Name takes `share` of what the `fixed`-width Size, Type and
-/// Modified leave, Path the rest. Short of room, the name comes first: Path gives way, down to `path_min` and then
-/// out, then Type, Size and Modified drop out in that order, before Name goes under `name_min`. A column out is an
-/// empty box where it would be. In RTL, the whole row mirrors (column 0 ends up flush against the right edge) while
+/// Left/right edges of the columns ([`col_defs`]) in a row `width` wide, packed left-to-right with `pad` on each side
+/// and `gap` between columns: Name takes `share` of what the `fixed`-width others leave, Path the rest. Columns with
+/// their bit in `off` are out. Short of room, the name comes first: Path gives way, down to `path_min` and then out,
+/// then Attributes, Accessed, Created, Type, Size and Modified drop out in that order, before Name goes under
+/// `name_min`. A column out is an empty box where it would be. In RTL, the whole row mirrors (column 0 ends up flush against the right edge) while
 /// keeping each column's own width and reading-order index — callers that already treat `out[k].0` as "column k's
 /// near edge" don't need a separate RTL branch.
 #[allow(clippy::too_many_arguments)]
-fn fit_cols(width: i32, pad: i32, gap: i32, share: f64, fixed: [i32; 3], name_min: i32, path_min: i32, rtl: bool) -> [(i32, i32); 5] {
-    let mut w = [0, 0, fixed[0], fixed[1], fixed[2]];
-    let mut on = [true; 5];
-    for out in [1, 3, 2, 4, usize::MAX] {
+fn fit_cols(width: i32, pad: i32, gap: i32, share: f64, fixed: [i32; NCOL - 2], off: u8, name_min: i32, path_min: i32, rtl: bool) -> [(i32, i32); NCOL] {
+    let mut w = [0; NCOL];
+    w[2..].copy_from_slice(&fixed);
+    let mut on: [bool; NCOL] = std::array::from_fn(|k| k == 0 || off & (1 << k) == 0);
+    for out in [1, 7, 6, 5, 3, 2, 4, usize::MAX] {
         let n = on.iter().filter(|&&o| o).count() as i32;
-        let fixed_w: i32 = (2..5).filter(|&k| on[k]).map(|k| w[k]).sum();
+        let fixed_w: i32 = (2..NCOL).filter(|&k| on[k]).map(|k| w[k]).sum();
         let room = (width - 2 * pad - (n - 1) * gap - fixed_w).max(0);
         (w[0], w[1]) = if on[1] {
             let name = ((room as f64 * share).round() as i32).max(name_min.min(room));
@@ -2793,8 +2890,8 @@ fn fit_cols(width: i32, pad: i32, gap: i32, share: f64, fixed: [i32; 3], name_mi
         on[out] = false;
     }
     let mut x = pad;
-    let mut cols = [(0, 0); 5];
-    for k in 0..5 {
+    let mut cols = [(0, 0); NCOL];
+    for k in 0..NCOL {
         if on[k] {
             cols[k] = (x, x + w[k]);
             x += w[k] + gap;
@@ -2825,6 +2922,88 @@ fn fmt_size(n: i64) -> String {
 }
 
 /// The user's short date + time, like Explorer and Everything show it.
+/// Row `d` of a list with headings on rows `heads` as the result's own index: `Ok(i)` an item, `Err(k)` heading `k`.
+fn back(heads: &[usize], d: usize) -> Result<usize, usize> {
+    let k = heads.partition_point(|&h| h <= d);
+    if k > 0 && heads[k - 1] == d {
+        Err(k - 1)
+    } else {
+        Ok(d - k)
+    }
+}
+/// The result's items in rows `a..=b` (headings left out), as a range of its own indices.
+fn back_range(heads: &[usize], a: usize, b: usize) -> Option<(usize, usize)> {
+    let lo = a - heads.partition_point(|&h| h < a);
+    let hi = (b + 1).checked_sub(heads.partition_point(|&h| h <= b))?.checked_sub(1)?;
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// What Group by can group by: these columns.
+const GROUPS: [&str; 4] = ["name", "type", "size", "mtime"];
+
+/// The group item `h` goes in, grouped by column `by`, as Explorer names them. Folders are a group of their own
+/// (they're listed first) but by type, where they're "File folder" anyway.
+fn group_label(by: &str, h: &crate::application::index::Hit) -> String {
+    if h.is_dir && by != "type" {
+        return t("group.folders").into();
+    }
+    match by {
+        "type" => type_cache(&ext_of(&h.name), h.is_dir),
+        // Explorer's size groups, by their ranges (its Tiny, Small… names left out)
+        "size" => match h.size.max(0) as u64 {
+            0 => "0 KB",
+            n if n < 16 << 10 => "0 - 16 KB",
+            n if n < 1 << 20 => "16 KB - 1 MB",
+            n if n < 128 << 20 => "1 - 128 MB",
+            n if n < 1 << 30 => "128 MB - 1 GB",
+            n if n < 4 << 30 => "1 - 4 GB",
+            _ => "> 4 GB",
+        }
+        .into(),
+        "mtime" => t(date_group(h.modified, chrono::Local::now())).into(),
+        _ => match h.name.chars().next().map(|c| c.to_ascii_uppercase()) {
+            Some('A'..='H') => "A - H".into(),
+            Some('I'..='P') => "I - P".into(),
+            Some('Q'..='Z') => "Q - Z".into(),
+            Some('0'..='9') => "0 - 9".into(),
+            _ => "#".into(),
+        },
+    }
+}
+/// The date group (a key) a time `ms` falls in, seen from `now`: today, yesterday, this week…
+fn date_group(ms: i64, now: chrono::DateTime<chrono::Local>) -> &'static str {
+    use chrono::Datelike;
+    let Some(d) = chrono::DateTime::from_timestamp_millis(ms).filter(|_| ms > 0).map(|t| t.with_timezone(&chrono::Local).date_naive()) else { return "group.older" };
+    let today = now.date_naive();
+    let monday = |d: chrono::NaiveDate| d - chrono::Days::new(d.weekday().num_days_from_monday() as u64);
+    let month = |d: chrono::NaiveDate| (d.year(), d.month());
+    let last_month = if today.month() == 1 { (today.year() - 1, 12) } else { (today.year(), today.month() - 1) };
+    if d >= today {
+        "help.today"
+    } else if d == today - chrono::Days::new(1) {
+        "help.yesterday"
+    } else if d >= monday(today) {
+        "help.this_week"
+    } else if d >= monday(today) - chrono::Days::new(7) {
+        "help.last_week"
+    } else if month(d) == month(today) {
+        "help.this_month"
+    } else if month(d) == last_month {
+        "help.last_month"
+    } else if d.year() == today.year() {
+        "help.this_year"
+    } else if d.year() == today.year() - 1 {
+        "help.last_year"
+    } else {
+        "group.older"
+    }
+}
+
+/// A file's attributes as Explorer's Attributes column shows them: "RHSA" for read-only, hidden, system, archive…
+fn attr_letters(a: u32) -> String {
+    [(0x1, 'R'), (0x2, 'H'), (0x4, 'S'), (0x20, 'A'), (0x800, 'C'), (0x4000, 'E'), (0x400, 'L'), (0x1000, 'O')].iter().filter(|f| a & f.0 != 0).map(|f| f.1).collect()
+}
+
 fn fmt_date(ms: i64) -> Vec<u16> {
     use chrono::{Datelike, Timelike};
     let Some(t) = chrono::DateTime::from_timestamp_millis(ms).filter(|_| ms > 0) else { return Vec::new() };
@@ -2930,6 +3109,21 @@ fn watch(q: &str) -> bool {
 }
 
 /// The folder a query lists: `child:"C:\dir"` / `descendant:"C:\dir"`, maybe followed by more words.
+/// A folder's parent: None at a drive's top, or a share's (\\server alone is no folder).
+fn parent_dir(dir: &str) -> Option<&str> {
+    dir.rsplit_once('\\').map(|(p, _)| p).filter(|p| !p.is_empty() && !(p.starts_with(r"\\") && !p[2..].contains('\\')))
+}
+/// A query's leading folder (`child:"D"` or `descendant:"D"`), and the rest.
+fn split_scope(q: &str) -> (&str, &str) {
+    let t = q.trim_start();
+    for p in ["child:\"", "descendant:\""] {
+        if let Some(k) = t.strip_prefix(p).and_then(|r| r.find('"')) {
+            let end = p.len() + k + 1;
+            return (&t[..end], t[end..].trim_start());
+        }
+    }
+    ("", q)
+}
 fn listed_dir(q: &str) -> Option<String> {
     let q = q.trim();
     let (d, _) = ["child:\"", "descendant:\""].iter().find_map(|p| q.strip_prefix(p))?.split_once('"')?;
@@ -3030,7 +3224,7 @@ impl Ui {
     fn browse_to(&self, dir: &str) {
         let q = self.browse_q(dir);
         self.visit(&q);
-        unsafe { SetWindowTextW(self.edit, wz(&q).as_ptr()) };
+        self.set_box(&q);
     }
     fn browse_q(&self, dir: &str) -> String {
         let deep = self.browse == 2 && !crate::direct::outside(dir); // a share is read a folder at a time
@@ -3117,6 +3311,8 @@ impl Ui {
             fresh: true,
             terms: Vec::new(),
             matches: 0,
+            gstarts: Vec::new(),
+            heads: Vec::new(),
             version: None,
             objects: 0,
             changes: 0,
@@ -3211,7 +3407,7 @@ impl Ui {
         if let Some(t) = self.tabs.get_mut(self.cur).filter(|t| t.root.leaves().contains(&id)) {
             t.focus = id;
         }
-        unsafe { SetWindowTextW(self.edit, wz(&self.args.q).as_ptr()) };
+        self.set_box(&self.args.q);
         self.layout();
         self.invalidate_all();
         self.want_preview();
@@ -3232,10 +3428,10 @@ impl Ui {
         }
         unsafe { KillTimer(self.main, T_TYPE) };
         self.typing = false;
-        let n = unsafe { GetWindowTextLengthW(self.edit) };
-        let mut b = vec![0u16; n as usize + 1];
-        unsafe { GetWindowTextW(self.edit, b.as_mut_ptr(), n + 1) };
-        let q = String::from_utf16_lossy(&b[..n as usize]);
+        if self.raw.borrow().as_ref().is_some_and(|r| r.1) {
+            return; // a path being edited: gone to (or searched for) on Enter, see `cook_box`
+        }
+        let q = self.box_q();
         if q != self.args.q {
             let old = listed_dir(&self.args.q);
             self.args.q = q;
@@ -3401,7 +3597,7 @@ impl Ui {
                 return true;
             }
             Hit::ColEdge(id, k) => {
-                let mut w = [0; 5];
+                let mut w = [0; NCOL];
                 for &(r, h) in &self.hits {
                     if let Hit::Col(p, j) = h {
                         if p == id {
@@ -3909,6 +4105,14 @@ impl Ui {
             self.bury(false);
             moved = true;
         }
+        if self.crumb_fading() {
+            unsafe { InvalidateRect(self.main, &self.search_box, 0) };
+            moved = true;
+        }
+        if self.pill_moving() {
+            unsafe { InvalidateRect(self.list, null(), 0) };
+            moved = true;
+        }
         let dragged = match &self.drag {
             Some(Drag { grab: Grab::Tab(k), on: true, .. }) => Some(*k),
             _ => None,
@@ -3976,9 +4180,39 @@ impl Ui {
         moved
     }
     /// Whether `step_ui` has anything to do.
+    /// A path part let go of, its press still fading (one frame more past the end, to clear it).
+    fn crumb_fading(&self) -> bool {
+        self.crumb_press.as_ref().is_some_and(|p| !p.2 && p.1.elapsed().as_secs_f32() < PRESS_FADE + 0.05)
+    }
+    /// The undo pill (`pill`) shown: what was done, in its kind's colour, for a moment.
+    pub(super) fn pill(&mut self, s: String, c: u32) {
+        if !self.pills {
+            return self.flash(s);
+        }
+        self.pill = Some((s, c, Instant::now()));
+        unsafe {
+            InvalidateRect(self.list, null(), 0);
+            SetTimer(self.main, T_PILL, (PILL_SHOW * 1000.0) as u32, None);
+        }
+    }
+    /// The pill's opacity: easing in, held, fading out; none once gone.
+    fn pill_a(&self) -> Option<f32> {
+        let t = self.pill.as_ref()?.2.elapsed().as_secs_f32();
+        let a = if t < PILL_IN { t / PILL_IN } else { 1.0 - ((t - PILL_SHOW) / PILL_FADE).max(0.0) };
+        (a > 0.0).then_some(a)
+    }
+    /// The pill easing in or fading out (one frame more past the end, to clear it).
+    fn pill_moving(&self) -> bool {
+        self.pill.as_ref().is_some_and(|p| {
+            let t = p.2.elapsed().as_secs_f32();
+            t < PILL_IN + 0.05 || (PILL_SHOW..PILL_SHOW + PILL_FADE + 0.05).contains(&t)
+        })
+    }
     fn ui_moving(&self) -> bool {
         let hot = self.gut.is_some() || matches!(self.hot, Some(Hit::Gutter(_)));
-        self.gut_to.is_some()
+        self.crumb_fading()
+            || self.pill_moving()
+            || self.gut_to.is_some()
             || !self.dying.is_empty()
             || self.ov.as_ref().is_some_and(|o| o.r != o.to || o.a != if o.on { 1.0 } else { 0.0 } || o.v != [0.0; 4])
             || self.tabs.iter().any(|t| t.x != t.to || t.v != 0.0 || t.born.is_some())
@@ -3992,13 +4226,13 @@ impl Ui {
     /// All: an empty search box.
     fn browse_all(&self) {
         self.visit("");
-        unsafe { SetWindowTextW(self.edit, wz("").as_ptr()) };
+        self.set_box("");
     }
 
     /// One of Mosaic's own lists (see [`LISTS`]): Home, Recent, This PC… The search box gets its word.
     fn browse_list(&self, q: &str) {
         self.visit(q);
-        unsafe { SetWindowTextW(self.edit, wz(q).as_ptr()) };
+        self.set_box(q);
     }
 
     /// Remember `q` as the newest place (dropping any "forward" ones), after the one we are leaving.
@@ -4033,7 +4267,20 @@ impl Ui {
 
     /// Back / forward through the places visited. A search typed since the last move is kept as a place too.
     fn go_hist(&mut self, back: bool) {
-        if !self.can_go(back) {
+        self.go_hist_by(back, 1);
+    }
+    /// The places Back (or Forward) goes to, nearest first: what its right-click lists.
+    fn hist_steps(&self, back: bool) -> Vec<String> {
+        let h = self.hist.borrow();
+        let (v, i) = &*h;
+        match back {
+            true if v.get(*i).is_some_and(|q| *q != self.args.q) => v[..=*i].iter().rev().cloned().collect(),
+            true => v[..*i].iter().rev().cloned().collect(),
+            false => v.get(*i + 1..).unwrap_or_default().to_vec(),
+        }
+    }
+    fn go_hist_by(&mut self, back: bool, steps: usize) {
+        if steps == 0 || steps > self.hist_steps(back).len() {
             return;
         }
         let q = {
@@ -4044,10 +4291,10 @@ impl Ui {
                 v.push(self.args.q.clone());
                 *i += 1;
             }
-            *i = if back { *i - 1 } else { *i + 1 };
+            *i = if back { *i - steps } else { *i + steps };
             v[*i].clone()
         };
-        unsafe { SetWindowTextW(self.edit, wz(&q).as_ptr()) };
+        self.set_box(&q);
     }
 
     /// Browse off / contents / subfolders; a folder listing on screen is redone under the new mode.
@@ -4081,6 +4328,158 @@ impl Ui {
 
     /// The folder on screen: what a Browse listing (`child:"…"` / `descendant:"…"`, maybe narrowed by more words)
     /// shows. Drive roots get their `\`.
+    // -- the address: the folder the box searches in, as its path's parts left of it (Explorer's breadcrumb bar)
+    /// The folders on the way to the box's scope, from its drive (or share).
+    fn crumb_dirs(&self) -> Vec<String> {
+        let Some(d) = listed_dir(&self.scope.borrow()) else { return Vec::new() };
+        let unc = d.starts_with(r"\\");
+        let parts: Vec<&str> = d.trim_end_matches('\\').split('\\').collect();
+        let from = if unc { 4 } else { 1 }; // \\server\share, or C:
+        let dirs = (from.min(parts.len())..=parts.len()).map(|k| parts[..k].join("\\") + if k == 1 && !unc { "\\" } else { "" });
+        (!unc).then(|| PC.to_string()).into_iter().chain(dirs).collect()
+    }
+    /// A path part clicked (or picked from the `…` part's menu): its folder, or This PC.
+    fn crumb_go(&self, d: &str) {
+        match d == PC {
+            true => self.browse_list(PC),
+            false => self.browse_to(d),
+        }
+    }
+    /// Each part's box, the › box after it, and its folder. When they'd leave the words too little room, the leading
+    /// ones fold into a first `…` part (folder "", no ›) that lists them.
+    fn crumbs(&self) -> Vec<(RECT, RECT, String)> {
+        let sb = self.search_box;
+        let key = (self.scope.borrow().clone(), [sb.left, sb.top, sb.right, sb.bottom]);
+        if let Some(c) = self.crumb_cache.borrow().as_ref().filter(|c| c.0 == key) {
+            return c.1.clone();
+        }
+        let c = self.lay_crumbs();
+        *self.crumb_cache.borrow_mut() = Some((key, c.clone()));
+        c
+    }
+    fn lay_crumbs(&self) -> Vec<(RECT, RECT, String)> {
+        let dirs = self.crumb_dirs();
+        let sb = self.search_box;
+        let (top, bottom) = (sb.top + 1, sb.bottom - 1); // the bar's height, inside its border
+        let width = |s: &str| self.gfx.width(s, &self.gfx.f.reg) + self.px(10);
+        let ws: Vec<i32> = dirs.iter().map(|d| width(&crumb_label(d))).collect();
+        let (chev, ell) = (self.px(16), width("…"));
+        let room = sb.right - sb.left - (sb.bottom - sb.top) - self.px(160); // the copy button, and the words
+        let fits = |k: usize| (k > 0) as i32 * ell + ws[k..].iter().map(|w| w + chev).sum::<i32>() <= room;
+        let first = (0..dirs.len()).find(|&k| fits(k)).unwrap_or(dirs.len().saturating_sub(1));
+        let mut x = sb.left + self.px(3);
+        let mut out = Vec::new();
+        if first > 0 {
+            out.push((RECT { left: x, top, right: x + ell, bottom }, RECT { left: x + ell, top, right: x + ell, bottom }, String::new()));
+            x += ell;
+        }
+        for (d, w) in dirs.into_iter().zip(ws).skip(first) {
+            let r = RECT { left: x, top, right: x + w, bottom };
+            x += w + chev;
+            out.push((r, RECT { left: r.right, top, right: x, bottom }, d));
+        }
+        out
+    }
+    /// The folders folded into the `…` part, nearest first.
+    fn crumbs_folded(&self) -> Vec<String> {
+        let (all, shown) = (self.crumb_dirs(), self.crumbs().len());
+        all[..(all.len() + 1).saturating_sub(shown).min(all.len())].iter().rev().cloned().collect()
+    }
+    /// Puts `q` in the search box: the folder it's scoped to (a leading `child:"D"` or `descendant:"D"`) as the
+    /// parts left of the box, the rest (the words) in it. ponytail: right-to-left languages get it all as text.
+    fn set_box(&self, q: &str) {
+        self.raw.borrow_mut().take(); // gone somewhere: the address as text is over, never put back over this
+        let (scope, words) = if self.rtl { ("", q) } else { split_scope(q) };
+        let moved = *self.scope.borrow() != scope;
+        if moved {
+            *self.scope.borrow_mut() = scope.to_string();
+            self.place_edit();
+            unsafe { InvalidateRect(self.main, &self.search_box, 0) };
+        }
+        unsafe { SetWindowTextW(self.edit, wz(words).as_ptr()) };
+    }
+    /// What the search box says: its folder, then the words typed after it.
+    fn box_q(&self) -> String {
+        let n = unsafe { GetWindowTextLengthW(self.edit) };
+        let mut b = vec![0u16; n as usize + 1];
+        let got = unsafe { GetWindowTextW(self.edit, b.as_mut_ptr(), n + 1) };
+        let words = String::from_utf16_lossy(&b[..got.max(0) as usize]);
+        let scope = self.scope.borrow();
+        match (scope.is_empty(), words.trim().is_empty()) {
+            (true, _) => words,
+            (false, true) => scope.clone(),
+            (false, false) => format!("{scope} {}", words.trim_start()),
+        }
+    }
+    /// Ctrl+L / F4 / a double-click in the empty box: the address as text, all selected, to copy, edit or paste
+    /// over (Explorer's address bar turning to text): a folder's plain path, else the whole query. The parts again
+    /// on Enter or Esc, or once the box is left (`cook_box`).
+    fn raw_box(&self) {
+        let q = self.box_q();
+        let path = listed_dir(&q).filter(|_| split_scope(&q).1.is_empty());
+        let text = path.clone().unwrap_or_else(|| q.clone());
+        *self.raw.borrow_mut() = Some((q, path.is_some()));
+        self.scope.borrow_mut().clear();
+        self.place_edit();
+        unsafe {
+            InvalidateRect(self.main, &self.search_box, 0);
+            SetWindowTextW(self.edit, wz(&text).as_ptr());
+            SetFocus(self.edit);
+            SendMessageW(self.edit, 0x00B1, 0, -1); // EM_SETSEL: all
+        }
+    }
+    /// The text back to the parts. A path shown: with `go` (Enter) the folder typed is gone to, other words are
+    /// searched for; without, it's put back as it was. True when that took the key.
+    fn cook_box(&mut self, go: bool) -> bool {
+        let Some((q, path)) = self.raw.borrow_mut().take() else { return false };
+        let text = self.box_q();
+        if !path {
+            self.set_box(&text);
+            return false;
+        }
+        let typed = text.trim().trim_matches('"');
+        match go {
+            false => self.set_box(&q),
+            true if !typed.is_empty() && std::path::Path::new(typed).is_dir() => match listed_dir(&q).is_some_and(|d| d.trim_end_matches('\\').eq_ignore_ascii_case(typed.trim_end_matches('\\'))) {
+                true => self.set_box(&q),
+                false => self.browse_to(typed),
+            },
+            true => {
+                self.set_box(&text);
+                self.typing = true;
+                self.typed();
+            }
+        }
+        true
+    }
+    /// The copy button's box: its icon's square, or wide enough for "Copied" just after a click.
+    fn copy_box(&self) -> RECT {
+        let sb = self.search_box;
+        let cs = sb.bottom - sb.top - self.px(6);
+        let w = if self.copied { (self.gfx.width(t("history.copied"), &self.gfx.f.reg) + self.px(14)).max(cs) } else { cs };
+        RECT { left: sb.right - self.px(3) - w, top: sb.top + self.px(3), right: sb.right - self.px(3), bottom: sb.top + self.px(3) + cs }
+    }
+    /// The search box's edit: right of the path's parts, up to the copy button. Its line's height.
+    fn place_edit(&self) -> i32 {
+        let sb = self.search_box;
+        let (box_h, cs) = (sb.bottom - sb.top, self.copy_box().right - self.copy_box().left);
+        let left = self.crumbs().last().map_or(sb.left + self.px(8), |c| c.1.right + self.px(4));
+        unsafe {
+            let mut tm: TEXTMETRICW = zeroed();
+            let dc = GetDC(self.edit);
+            let old = SelectObject(dc, self.edit_font);
+            GetTextMetricsW(dc, &mut tm);
+            SelectObject(dc, old);
+            ReleaseDC(self.edit, dc);
+            MoveWindow(self.edit, left, sb.top + (box_h - tm.tmHeight) / 2, (sb.right - self.px(6) - cs - left).max(1), tm.tmHeight, 1);
+            tm.tmHeight
+        }
+    }
+    /// The part (or with `true`, the › after it) at a point: its index, its folder, its box.
+    fn crumb_at(&self, x: i32, y: i32) -> Option<(usize, bool, String, RECT)> {
+        self.crumbs().into_iter().enumerate().find_map(|(k, (r, c, d))| [(r, false), (c, true)].into_iter().find(|b| inside(&b.0, x, y)).map(|(b, chev)| (k, chev, d.clone(), b)))
+    }
+
     fn here(&self) -> Option<String> {
         listed_dir(&self.args.q)
     }
@@ -4089,10 +4488,11 @@ impl Ui {
     fn search_in(&self, dir: &str) {
         let q = format!("descendant:\"{}\" ", dir.trim_end_matches('\\'));
         self.visit(q.trim_end());
+        self.set_box(&q);
         unsafe {
-            SetWindowTextW(self.edit, wz(&q).as_ptr());
             SetFocus(self.edit);
-            SendMessageW(self.edit, 0x00B1, q.encode_utf16().count(), q.encode_utf16().count() as isize); // EM_SETSEL: caret at the end
+            let n = GetWindowTextLengthW(self.edit) as usize;
+            SendMessageW(self.edit, 0x00B1, n, n as isize); // EM_SETSEL: caret at the end
         }
     }
 
@@ -4100,7 +4500,7 @@ impl Ui {
     fn find_dupes(&self, dir: &str) {
         let q = format!("dupe: descendant:\"{}\"", dir.trim_end_matches('\\'));
         self.visit(&q);
-        unsafe { SetWindowTextW(self.edit, wz(&q).as_ptr()) };
+        self.set_box(&q);
     }
 
     fn select_all(&mut self) {
@@ -4127,6 +4527,22 @@ impl Ui {
     }
 
     /// Where item `i`'s name is drawn (as `paint` puts it), which its rename field covers.
+    /// Item `i`'s check box, when it shows one: over the icon in the list, in the tile's corner.
+    fn check_box(&self, i: usize) -> Option<RECT> {
+        if !self.checks || self.get(i).is_none_or(|r| r.head) || !(self.sel.has(i) || self.hover == Some(i)) {
+            return None;
+        }
+        let (x, top) = self.spot(i);
+        let (x, top) = (x as i32, top.round() as i32);
+        let b = self.px(16);
+        let (left, top) = if self.grid {
+            (x + self.px(G + 4), top + self.px(G + 4))
+        } else {
+            let c = self.cols(self.cw())[0];
+            (if self.rtl { c.1 - self.px(17) } else { c.0 + self.px(1) }, top + (self.rh() - b) / 2)
+        };
+        Some(RECT { left, top, right: left + b, bottom: top + b })
+    }
     fn name_box(&self, i: usize) -> RECT {
         let (x, top) = self.spot(i);
         let (x, top) = (x as i32, top.round() as i32);
@@ -4155,8 +4571,7 @@ impl Ui {
     /// The listed folder's parent: None without a folder listing, or already at a drive's top, or a share's.
     fn up_dir(&self) -> Option<&str> {
         let dir = self.args.q.trim().strip_prefix("child:\"").or_else(|| self.args.q.trim().strip_prefix("descendant:\"")).and_then(|d| d.strip_suffix('"'))?;
-        // \\server alone is no folder
-        dir.rsplit_once('\\').map(|(p, _)| p).filter(|p| !p.is_empty() && !(p.starts_with(r"\\") && !p[2..].contains('\\')))
+        parent_dir(dir)
     }
 
     fn run(&mut self, keep: bool) {
@@ -4207,7 +4622,7 @@ impl Ui {
             (self.live_cost, self.live_at) = (self.live_at.elapsed(), Instant::now());
         }
         // a live refresh of a folder nothing changed in: the very rows on screen, so they stay as they are
-        if !fresh && r.stamp.is_some() && r.stamp == self.version && r.total == self.matches && r.error.is_none() && args == self.shown {
+        if !fresh && r.stamp.is_some() && r.stamp == self.version && r.total + self.gstarts.len() == self.matches && r.error.is_none() && args == self.shown {
             return;
         }
         self.version = r.stamp;
@@ -4236,13 +4651,32 @@ impl Ui {
         self.changes = st.changes;
         self.scanning = st.state == "indexing";
         self.error = r.error.clone().or((st.state == "error").then_some(st.message));
-        self.matches = r.total;
         self.shown = args;
+        // Group by: where each group starts, from every item's place in it (ponytail: 50,000 items at most)
+        self.gstarts = if self.grouping() && r.total <= 50_000 {
+            let all = find(&self.shown, 0, r.total, &self.backend.handle()).hits;
+            let mut g: Vec<(usize, String)> = Vec::new();
+            for (i, h) in all.iter().enumerate() {
+                let l = group_label(&self.shown.sort, h);
+                if g.last().is_none_or(|x| x.1 != l) {
+                    g.push((i, l));
+                }
+            }
+            g
+        } else {
+            Vec::new()
+        };
+        self.heads = self.gstarts.iter().enumerate().map(|(k, g)| g.0 + k).collect();
+        self.matches = r.total + self.gstarts.len();
         self.pages.clear();
         self.order.clear();
         self.texts.clear();
-        let rows = r.hits.into_iter().map(|h| self.row(h)).collect();
-        self.put_page(0, rows);
+        if self.gstarts.is_empty() {
+            let rows = r.hits.into_iter().map(|h| self.row(h)).collect();
+            self.put_page(0, rows);
+        } else {
+            self.ensure(0);
+        }
         if fresh {
             self.y = 0.0;
             self.target = 0.0;
@@ -4318,6 +4752,7 @@ impl Ui {
             if Instant::now() > until {
                 LISTED.set(None);
             } else if let Some(k) = find(&self.shown, 0, self.matches.min(5000), &self.backend.handle()).hits.iter().position(|h| h.path.eq_ignore_ascii_case(&p)) {
+                let k = self.row_of(k);
                 LISTED.set(None);
                 self.set_sel(Sel::one(k), Some(k), Some(Some(k)));
                 self.show_row(k);
@@ -4338,6 +4773,18 @@ impl Ui {
     fn spot(&self, i: usize) -> (f64, f64) {
         let n = self.ncols();
         (if self.grid { self.cell_x(i % n).0 as f64 } else { 0.0 }, (i / n) as f64 * self.rh() as f64 - self.y)
+    }
+    /// An item check box, ticked when the item is selected.
+    fn check_mark(&self, r: &RECT, on: bool) {
+        let rad = (3.0 * self.scale) as f32;
+        match on {
+            true => self.cl.rrect(r, rad, Some(theme().accent), None),
+            false => self.cl.rrect(r, rad, Some(theme().bg), Some(theme().muted)),
+        }
+        if on {
+            let (x, y) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
+            self.cl.check(x, y, (r.right - r.left) as f32 * 0.28, theme().bg, (1.6 * self.scale) as f32);
+        }
     }
     /// The outline around a file a live refresh brought in: closes in on the item as it fades in, holds, fades out.
     fn glow(&self, path: &str, bx: &RECT, rad: f32) {
@@ -4448,6 +4895,9 @@ impl Ui {
             size_s: if h.is_dir && h.size < 0 { Vec::new() } else { w(&fmt_size(h.size.max(0))) },
             ty: w(&type_cache(&ext, h.is_dir)),
             date: fmt_date(h.modified),
+            created: fmt_date(h.created),
+            accessed: fmt_date(h.accessed),
+            attrs: w(&attr_letters(h.attributes)),
             hidden: h.attributes & 0x2 != 0,
             link: matches!(ext.as_deref(), Some("lnk" | "url")),
             sys: self.sys_icon(&ext, h.is_dir),
@@ -4456,7 +4906,52 @@ impl Ui {
             size: h.size.max(0),
             is_dir: h.is_dir,
             path: h.path,
+            head: false,
         }
+    }
+
+    /// Group by's heading row for a group of `n` items.
+    fn head_row(&self, label: &str, n: usize) -> Row {
+        Row {
+            path: format!("\0group:{label}"),
+            name: w(&format!("{label} ({})", self.num(n))),
+            dir: Vec::new(),
+            size_s: Vec::new(),
+            ty: Vec::new(),
+            date: Vec::new(),
+            created: Vec::new(),
+            accessed: Vec::new(),
+            attrs: Vec::new(),
+            hidden: false,
+            link: false,
+            size: 0,
+            is_dir: false,
+            sys: -1,
+            own: false,
+            tkey: String::new(),
+            head: true,
+        }
+    }
+
+    /// Group by in effect: the list (tiles don't group) and a grouping picked.
+    fn grouping(&self) -> bool {
+        !self.grid && self.grouped && GROUPS.contains(&self.shown.sort.as_str())
+    }
+    fn back(&self, d: usize) -> Result<usize, usize> {
+        back(&self.heads, d)
+    }
+    fn back_range(&self, a: usize, b: usize) -> Option<(usize, usize)> {
+        back_range(&self.heads, a, b)
+    }
+    /// The row the result's item `i` is on.
+    fn row_of(&self, i: usize) -> usize {
+        i + self.gstarts.partition_point(|g| g.0 <= i)
+    }
+    /// A heading row `d`'s items, as rows.
+    fn group_rows(&self, d: usize) -> Option<(usize, usize)> {
+        let k = self.back(d).err()?;
+        let end = self.heads.get(k + 1).map_or(self.matches, |&h| h);
+        (end > d + 1).then_some((d + 1, end - 1))
     }
 
     fn put_page(&mut self, p: usize, rows: Vec<Row>) {
@@ -4473,6 +4968,28 @@ impl Ui {
     /// there in the frame that shows them (no blank rows, no placeholder flash).
     fn ensure(&mut self, p: usize) {
         if self.pages.contains_key(&p) || p * PG >= self.matches {
+            return;
+        }
+        if !self.gstarts.is_empty() {
+            let (a, b) = (p * PG, ((p + 1) * PG).min(self.matches) - 1);
+            let mut hits = match self.back_range(a, b) {
+                Some((lo, hi)) => find(&self.shown, lo, hi + 1 - lo, &self.backend.handle()).hits.into_iter(),
+                None => Vec::new().into_iter(),
+            };
+            let mut rows = Vec::with_capacity(b + 1 - a);
+            for d in a..=b {
+                match self.back(d) {
+                    Err(k) => {
+                        let n = self.gstarts.get(k + 1).map_or(self.matches - self.gstarts.len(), |g| g.0) - self.gstarts[k].0;
+                        rows.push(self.head_row(&self.gstarts[k].1.clone(), n));
+                    }
+                    Ok(_) => match hits.next() {
+                        Some(h) => rows.push(self.row(h)),
+                        None => break, // the result changed under it: the next one lists it again
+                    },
+                }
+            }
+            self.put_page(p, rows);
             return;
         }
         let r = find(&self.shown, p * PG, PG, &self.backend.handle());
@@ -4717,7 +5234,7 @@ impl Ui {
         let mut seen = HashSet::new();
         // (key, path, icon only, a shortcut shown as what it opens, Both's kind folder and kind)
         let want: Vec<(String, String, bool, bool, Option<(String, u8)>)> = (r0 * self.per..((r1 + 1) * self.per).min(self.matches))
-            .filter_map(|i| self.get(i))
+            .filter_map(|i| self.get(i).filter(|r| !r.head))
             .filter_map(|r| {
                 let key = self.icon_key(&r.path, r.is_dir);
                 // a plain folder: what's inside (View > Icons…), else the type's jumbo folder
@@ -4809,7 +5326,7 @@ impl Ui {
             ti.rect = RECT { left: a, top, right: b, bottom: top + self.rh() };
             if let Some(r) = self.get(i) {
                 let details: Vec<String> = [&r.ty, &r.size_s, &r.date].into_iter().filter(|s| !s.is_empty()).map(|s| String::from_utf16_lossy(s)).collect();
-                text = wz(&format!("{}\n{}", r.path, details.join(" · ")));
+                text = wz(&format!("{}\n{}", r.path, details.join(" - ")));
             }
         }
         ti.lpszText = text.as_mut_ptr();
@@ -5138,13 +5655,14 @@ impl Ui {
             0 => Note("Select a file to preview"),
             1 => match self.sel.iter().next().and_then(|i| self.get(i)) {
                 None => Note(""),
+                Some(r) if r.head => Note(""),
                 Some(r) => File {
                     path: r.path.clone(),
                     name: String::from_utf16_lossy(&r.name),
                     detail: if r.is_dir {
-                        format!("{} · {}", String::from_utf16_lossy(&r.date), String::from_utf16_lossy(&r.dir))
+                        format!("{} - {}", String::from_utf16_lossy(&r.date), String::from_utf16_lossy(&r.dir))
                     } else {
-                        format!("{} · {} · {}", String::from_utf16_lossy(&r.size_s), String::from_utf16_lossy(&r.date), String::from_utf16_lossy(&r.dir))
+                        format!("{} - {} - {}", String::from_utf16_lossy(&r.size_s), String::from_utf16_lossy(&r.date), String::from_utf16_lossy(&r.dir))
                     },
                 },
             },
@@ -5229,6 +5747,30 @@ impl Ui {
             self.set_sel(res, f, Some(an));
         }
     }
+    /// A letter typed in the list (unless typing searches): the next item whose name starts with what was typed
+    /// within a second of each other selected, as in Explorer; the same letter again goes on to the next one with it.
+    fn jump(&mut self, c: char) {
+        let now = Instant::now();
+        let mut typed = TYPED.with(|t| t.take()).filter(|t| now - t.1 < Duration::from_secs(1)).map_or(String::new(), |t| t.0);
+        typed.extend(c.to_lowercase());
+        TYPED.with(|t| t.set(Some((typed.clone(), now))));
+        let first = typed.chars().next().unwrap_or(c);
+        let (want, skip) = match typed.chars().all(|x| x == first) {
+            true => (first.to_string(), 1), // "aaa": the next one starting with a
+            false => (typed, 0),
+        };
+        let n = self.matches;
+        let from = self.focus.map_or(0, |f| f + skip);
+        // ponytail: looks through 50,000 items at most (a search of everything has millions)
+        for k in 0..n.min(50_000) {
+            let i = (from + k) % n;
+            self.ensure(i / PG);
+            if self.get(i).is_some_and(|r| !r.head && String::from_utf16_lossy(&r.name).to_lowercase().starts_with(&want)) {
+                return self.move_to(i as isize, false);
+            }
+        }
+    }
+
     fn move_to(&mut self, n: isize, extend: bool) {
         if self.matches == 0 {
             return;
@@ -5283,8 +5825,10 @@ impl Ui {
             VK_BACK if !in_search => {
                 self.browse_up(); // as in Explorer
             }
-            // Ctrl+F / Ctrl+L / F3: to the search box, its text selected
-            0x46 | 0x4C if ctrl => unsafe {
+            // Ctrl+L / F4: the whole address as text; Ctrl+F / F3: to the search box, its words selected
+            0x4C if ctrl => self.raw_box(),
+            VK_F4 => self.raw_box(),
+            0x46 if ctrl => unsafe {
                 SetFocus(self.edit);
                 SendMessageW(self.edit, 0x00B1, 0, -1); // EM_SETSEL: all
             },
@@ -5306,10 +5850,11 @@ impl Ui {
             0xBB | 0x6B if ctrl => self.zoom(true),  // Ctrl + (= key or numpad)
             0xBD | 0x6D if ctrl => self.zoom(false), // Ctrl −
             0x41 if ctrl && !in_search => self.select_all(),
-            // as in Explorer: Ctrl+D deletes, Ctrl+Z undoes (in the search box, its own text's undo), Ctrl+Shift+1…6
-            // pick a view (1–4 icon sizes, 5 List and 6 Details: the list)
+            // as in Explorer: Ctrl+D deletes, Ctrl+Z undoes (in the search box, its own typing's undo first: it
+            // mostly holds the focus), Ctrl+Shift+1…6 pick a view (1–4 icon sizes, 5 List and 6 Details: the list)
             0x44 if ctrl && !in_search => return Some(Some(Act::Del)),
-            0x5A if ctrl && !in_search => return Some(Some(Act::Undo)),
+            0x5A if ctrl && !(in_search && unsafe { SendMessageW(self.edit, 0x00C6, 0, 0) } != 0) => return Some(Some(Act::Undo)), // EM_CANUNDO
+            0x59 if ctrl => return Some(Some(Act::Redo)), // (an edit box has no redo)
             0x48 if ctrl => return Some(Some(Act::History)),
             0x31..=0x36 if ctrl && shift => return Some(Some(Act::View(VIEWS[(vk as usize - 0x31).min(4)].1))),
             // tabs: `tab_key` (native_tabs.rs), ahead of this
@@ -5322,12 +5867,13 @@ impl Ui {
     /// Paths of the selection: from loaded rows when possible, else from the engine by index ranges.
     fn sel_paths(&mut self) -> Vec<String> {
         if self.sel.count() <= 500 {
-            if let Some(v) = self.sel.iter().map(|i| self.get(i).map(|r| r.path.clone())).collect::<Option<Vec<_>>>() {
-                return v;
+            if let Some(v) = self.sel.iter().map(|i| self.get(i).map(|r| (!r.head).then(|| r.path.clone()))).collect::<Option<Vec<_>>>() {
+                return v.into_iter().flatten().collect();
             }
         }
         let mut out: Vec<String> = Vec::new();
         for &(a, b) in &self.sel.0.clone() {
+            let Some((a, b)) = (if self.gstarts.is_empty() { Some((a, b)) } else { self.back_range(a, b) }) else { continue };
             let n = (b + 1 - a).min(20000usize.saturating_sub(out.len()));
             if n == 0 {
                 break;
@@ -5372,7 +5918,7 @@ impl Ui {
         }
         // Everything's formats: "$o items", "$o items | Size: $s | Date Modified: $m | Path: $p", "$o items | $x items selected | $z"
         let items = |n: usize| crate::i18n::t_count("item", n as i64, &self.num(n));
-        let mut t = items(self.matches);
+        let mut t = items(self.matches - self.gstarts.len());
         if self.scanning {
             t += &crate::i18n::t("status.indexing").replace("{items}", &items(self.objects));
         }
@@ -5399,9 +5945,9 @@ impl Ui {
         if let Some(e) = &self.error {
             t += &crate::i18n::t("status.error").replace("{e}", e);
         }
-        let n = self.sel.count();
+        let n = self.sel.count() - self.heads.iter().filter(|&&h| self.sel.has(h)).count(); // Group by's headings aren't items
         if n == 1 {
-            if let Some(r) = self.sel.iter().next().and_then(|i| self.get(i)) {
+            if let Some(r) = self.sel.iter().find(|i| self.heads.binary_search(i).is_err()).and_then(|i| self.get(i)) {
                 if !r.size_s.is_empty() {
                     t += &crate::i18n::t("status.size").replace("{size}", &String::from_utf16_lossy(&r.size_s));
                 }
@@ -5413,7 +5959,7 @@ impl Ui {
             let (mut bytes, mut seen) = (0i64, 0usize);
             for (&p, rows) in &self.pages {
                 for (k, r) in rows.iter().enumerate() {
-                    if self.sel.has(p * PG + k) {
+                    if self.sel.has(p * PG + k) && !r.head {
                         seen += 1;
                         bytes += r.size;
                     }
@@ -5430,21 +5976,20 @@ impl Ui {
     // -- layout (app.css in pixels: every number below is a CSS length times the DPI scale)
     /// Name, Path, Size, Type, Modified column boxes, left-to-right reading order even in
     /// RTL (see `fit_cols`) — callers index by column, not by screen side. A column with no width is out.
-    fn cols(&self, width: i32) -> [(i32, i32); 5] {
-        let (f, [s, t, m]) = self.colw;
-        fit_cols(width, self.px(16), self.px(10), f, [self.px(s), self.px(t), self.px(m)], self.px(180), self.px(60), self.rtl)
+    fn cols(&self, width: i32) -> [(i32, i32); NCOL] {
+        let (f, fixed) = self.colw;
+        fit_cols(width, self.px(16), self.px(10), f, fixed.map(|w| self.px(w)), self.col_off, self.px(180), self.px(60), self.rtl)
     }
     /// The edge after column `k` dragged to `x`: every pane's columns take the new widths.
     fn drag_col(&mut self, x: i32) {
         let Some((_, k, x0, w0)) = self.col_drag else { return };
         let d = if self.rtl { x0 - x } else { x - x0 };
-        let w = col_resize(w0, k, d, self.px(40));
+        let Some(j) = (k + 1..NCOL).find(|&j| w0[j] > 0) else { return };
+        let w = col_resize(w0, k, j, d, self.px(40));
         let css = |v: i32| (v as f64 / self.scale).round() as i32;
         let f = if w[0] > 0 && w[1] > 0 { w[0] as f64 / (w[0] + w[1]) as f64 } else { self.colw.0 };
         // a column that's out keeps the width it comes back with
-        let keep = |k: usize, old: i32| if w0[k] > 0 { css(w[k]) } else { old };
-        let [s, t, m] = self.colw.1;
-        let colw = (f.clamp(0.05, 0.95), [keep(2, s), keep(3, t), keep(4, m)]);
+        let colw = (f.clamp(0.05, 0.95), std::array::from_fn(|i| if w0[i + 2] > 0 { css(w[i + 2]) } else { self.colw.1[i] }));
         if colw != self.colw {
             self.colw = colw;
             self.col_gen += 1;
@@ -5468,6 +6013,7 @@ impl Ui {
     }
 
     fn layout_at(&mut self, first: usize) {
+        self.crumb_cache.take(); // the text's size or language may be new
         if self.guest {
             self.relayout = true; // once the focused pane is back in the fields
             return;
@@ -5549,14 +6095,7 @@ impl Ui {
             hits.push((RECT { left: self.search_box.right - px(3) - cs, top: top + px(3), right: self.search_box.right - px(3), bottom: top + px(3) + cs }, Hit::CopyPath));
             hits.push((self.search_box, Hit::Search));
             hits.push((filter, Hit::Filter));
-            let sb = self.search_box;
-            let mut tm: TEXTMETRICW = zeroed();
-            let dc = GetDC(self.edit);
-            let old = SelectObject(dc, self.edit_font);
-            GetTextMetricsW(dc, &mut tm);
-            SelectObject(dc, old);
-            ReleaseDC(self.edit, dc);
-            MoveWindow(self.edit, sb.left + px(8), sb.top + (box_h - tm.tmHeight) / 2, (sb.right - sb.left - px(14) - cs).max(1), tm.tmHeight, 1);
+            let text_h = self.place_edit();
             // status bar along the bottom (text on the left). At its right, like Explorer's and Everything's:
             // the active filter, then the view controls. Right to left: [List|Grid], 10, (grid: ▲, sort), names, 10, filter
             let bar_h = lh + px(12);
@@ -5604,7 +6143,7 @@ impl Ui {
             // the side panels: flush against the window's edges, from the toolbar down to the status bar, a hairline
             // between them and the lists, which run right up to it (no strip of background between)
             let (top, mut bottom) = (self.head_h, self.list_bottom());
-            self.place_save(wd, box_h, tm.tmHeight, &mut hits);
+            self.place_save(wd, box_h, text_h, &mut hits);
             let mut left = 0;
             match pos {
                 1 => {
@@ -5690,8 +6229,8 @@ impl Ui {
             let cols = self.cols(self.lh.right - self.lh.left);
             // the gaps between columns: drag to resize (first, so they win over the headers they overlap)
             let on = |k: usize| cols[k].1 > cols[k].0;
-            for k in (0..cols.len() - 1).filter(|&k| on(k) && on(k + 1)) {
-                let x = self.lh.left + if self.rtl { (cols[k].0 + cols[k + 1].1) / 2 } else { (cols[k].1 + cols[k + 1].0) / 2 };
+            for (k, j) in (0..NCOL).filter(|&k| on(k)).filter_map(|k| Some((k, (k + 1..NCOL).find(|&j| on(j))?))) {
+                let x = self.lh.left + if self.rtl { (cols[k].0 + cols[j].1) / 2 } else { (cols[k].1 + cols[j].0) / 2 };
                 hits.push((RECT { left: x - px(4), top: self.lh.top + px(4), right: x + px(4), bottom: self.lh.bottom - px(4) }, Hit::ColEdge(self.id, k)));
             }
             for (k, (a, b)) in cols.iter().enumerate().filter(|&(k, _)| on(k)) {
@@ -5732,11 +6271,16 @@ impl Ui {
             ("windows_view", (self.windows as u8).to_string()),
             ("preview", (self.show_pv as u8).to_string()),
             ("pvw", self.pv_w.to_string()),
-            ("cols", { let (f, [s, t, m]) = self.colw; format!("{f:.4},{s},{t},{m}") }),
+            ("cols", format!("{:.4},{}", self.colw.0, self.colw.1.map(|w| w.to_string()).join(","))),
+            ("col_off", self.col_off.to_string()),
             ("smooth", (self.smooth as u8).to_string()),
             ("folded", (self.folded as u8).to_string()),
             ("folder_color", (self.folder_color as u8).to_string()),
             ("show_ext", (self.show_ext as u8).to_string()),
+            ("checks", (self.checks as u8).to_string()),
+            ("pills", (self.pills as u8).to_string()),
+            ("type_search", (self.type_search as u8).to_string()),
+            ("group", (self.grouped as u8).to_string()),
             ("folder_icons", self.folder_icons.to_string()),
             ("folder_style", self.folder_style.to_string()),
             ("link_arrow", self.link_arrow.to_string()),
@@ -5877,8 +6421,12 @@ impl Ui {
             return;
         }
         let first = self.first_visible();
+        let regroup = grid != self.grid && self.grouped;
         self.grid = grid;
         self.size = size;
+        if regroup {
+            self.run(false);
+        }
         self.texts.clear();
         self.jumbo_clear(); // decoded at the old tile size
         self.layout_at(first);
@@ -5969,6 +6517,12 @@ impl Ui {
             Hit::CopyPath => {
                 if self.here().is_some_and(|d| unsafe { clip_text(self.main, &d) }) {
                     self.flash(t("status.path_copied").into());
+                    self.copied = true;
+                    self.place_edit(); // out of the word's way
+                    unsafe {
+                        InvalidateRect(self.main, &self.search_box, 0);
+                        SetTimer(self.main, T_COPIED, 1200, None);
+                    }
                 }
             }
             Hit::Tag => return None, // double-click only
@@ -6013,7 +6567,7 @@ impl Ui {
             Hit::Col(id, k) => {
                 self.activate(id);
                 let s = col_defs()[k].1;
-                let desc = if self.args.sort == s { self.args.dir != "desc" } else { s == "size" || s == "mtime" };
+                let desc = if self.args.sort == s { self.args.dir != "desc" } else { matches!(s, "size" | "mtime" | "created" | "accessed") };
                 self.args.sort = s.into();
                 self.args.dir = if desc { "desc" } else { "asc" }.into();
                 self.resort();
@@ -6063,7 +6617,37 @@ impl Ui {
         let sb = self.search_box;
         let focused = unsafe { GetFocus() } == self.edit;
         cv.rrect(&sb, rad(4.0), Some(theme().bg), Some(if focused { theme().accent } else { theme().line }));
-        if let (Some(&(r, h)), true) = (self.hits.iter().find(|x| x.1 == Hit::CopyPath), self.here().is_some()) {
+        // the folder it searches in: its path's parts, left of the words
+        // by folder, not place: a part pressed may sit elsewhere once the path is its own
+        let pressed = |d: &str| {
+            let (_, at, held) = self.crumb_press.as_ref().filter(|p| p.0 == d)?;
+            let t = if *held { 1.0 } else { 1.0 - at.elapsed().as_secs_f32() / PRESS_FADE };
+            (t > 0.0).then_some(t)
+        };
+        for (k, (r, c, d)) in self.crumbs().iter().enumerate() {
+            for (bx, chev) in [(r, false), (c, true)] {
+                let hot = self.crumb_hot == Some((k, chev));
+                // pressed: a step deeper than the hover, easing back once let go
+                let fill = match pressed(d).filter(|_| !chev) {
+                    Some(t) => Some(mix(if hot { theme().hl } else { theme().bg }, mix(theme().hl, theme().text, 0.14), t)),
+                    None => hot.then_some(theme().hl),
+                };
+                if let Some(f) = fill {
+                    cv.fill(bx, f, 1.0);
+                }
+            }
+            let label = if d.is_empty() { "…".to_string() } else { crumb_label(d) };
+            put_mid(g, cv, &label, &g.f.reg, r, r.top + (r.bottom - r.top - lh) / 2, theme().text);
+            if c.right > c.left {
+                let (cx, cy, h) = ((c.left + c.right) as f32 / 2.0, (c.top + c.bottom) as f32 / 2.0, rad(4.0));
+                cv.lines(&[(cx - h / 2.0, cy - h), (cx + h / 2.0, cy), (cx - h / 2.0, cy + h)], theme().muted, rad(1.4));
+            }
+        }
+        if let (Some(_), true, true) = (self.hits.iter().find(|x| x.1 == Hit::CopyPath), self.here().is_some(), self.copied) {
+            let r = self.copy_box();
+            cv.rrect(&r, rad(4.0), Some(theme().hl), None);
+            put_mid(g, cv, t("history.copied"), &g.f.reg, &r, r.top + (r.bottom - r.top - lh) / 2, theme().text);
+        } else if let (Some(&(r, h)), true) = (self.hits.iter().find(|x| x.1 == Hit::CopyPath), self.here().is_some()) {
             if hot(h) {
                 cv.rrect(&r, rad(4.0), Some(theme().hl), None);
             }
@@ -6364,7 +6948,7 @@ impl Ui {
             return; // tiles show thumbnails (they include exe/lnk icons)
         }
         let want: Vec<String> = (i0..i1)
-            .filter_map(|i| self.get(i))
+            .filter_map(|i| self.get(i).filter(|r| !r.head))
             .filter_map(|r| {
                 let key = self.icon_key(&r.path, r.is_dir);
                 ((r.own || key != r.path) && !self.own.contains_key(&key)).then_some(key)
@@ -6375,7 +6959,7 @@ impl Ui {
         }
     }
 
-    /// Laid-out text of item `i`: [name, path, size, type, date] in the list, [label] in the grid.
+    /// Laid-out text of item `i`: one per column ([`col_defs`]) in the list, [label] in the grid.
     fn item_texts(&mut self, i: usize) -> Option<Vec<Text>> {
         if let Some(t) = self.texts.get(&i) {
             return Some(t.clone());
@@ -6392,8 +6976,10 @@ impl Ui {
                 }
             }
         };
-        let shown = if self.show_ext || row.is_dir { &row.name[..] } else { stem(&row.name) };
-        let out: Vec<Text> = if self.grid {
+        let shown = if self.show_ext || row.is_dir || row.head { &row.name[..] } else { stem(&row.name) };
+        let out: Vec<Text> = if row.head {
+            vec![g.layout(shown, &g.f.reg, (self.cw() - self.px(40)).max(1) as f32, lh)?]
+        } else if self.grid {
             let t = g.layout(shown, &g.f.label, self.tile() as f32, 2.0 * lh)?;
             hl(&t, shown);
             vec![t]
@@ -6414,6 +7000,9 @@ impl Ui {
                 size,
                 g.layout(&row.ty, &g.f.reg, width(3), lh)?,
                 g.layout(&row.date, &g.f.reg, width(4), lh)?,
+                g.layout(&row.created, &g.f.reg, width(5), lh)?,
+                g.layout(&row.accessed, &g.f.reg, width(6), lh)?,
+                g.layout(&row.attrs, &g.f.reg, width(7), lh)?,
             ]
         };
         self.texts.insert(i, out.clone());
@@ -6489,6 +7078,25 @@ impl Ui {
                 if let Some(t) = texts.as_ref().and_then(|t| t.first()) {
                     self.cl.text_a(t, pv.left, pv.bottom + self.px(6), color, fade);
                 }
+                if let Some(r) = self.check_box(i) {
+                    self.check_mark(&r, sel);
+                }
+            } else if self.get(i).is_some_and(|r| r.head) {
+                // Group by's heading: its name and count in the accent colour, a line to the row's end
+                let top = (i as f64 * rh as f64 - self.y).round() as i32;
+                let bx = RECT { left: self.px(6), top: top + self.px(2), right: cw, bottom: top + rh - self.px(2) };
+                if sel || hover {
+                    self.cl.rrect(&bx, rad(6.0), Some(if sel { theme().sel } else { theme().row }), None);
+                }
+                if let Some(t) = texts.as_ref().and_then(|t| t.first()) {
+                    let x = self.px(16);
+                    self.cl.text_a(t, x, bx.top + (bx.bottom - bx.top - lh) / 2, theme().accent, 1.0);
+                    let end = x + gfx::metrics(t).widthIncludingTrailingWhitespace.ceil() as i32 + self.px(10);
+                    let y = (bx.top + bx.bottom) / 2;
+                    if end < cw - self.px(16) {
+                        self.cl.fill(&RECT { left: end, top: y, right: cw - self.px(16), bottom: y + 1 }, theme().line, 1.0);
+                    }
+                }
             } else {
                 let top = (i as f64 * rh as f64 - self.y).round() as i32 + dy;
                 let bx = RECT { left: self.px(6), top: top + self.px(2), right: cw, bottom: top + rh - self.px(2) };
@@ -6499,6 +7107,7 @@ impl Ui {
                 }
                 self.glow(&path, &bx, rad(6.0));
                 self.cmp_mark(&path, &bx);
+                let checked = self.check_box(i).map(|r| self.check_mark(&r, sel));
                 let cols = self.cols(cw);
                 let ty = bx.top + (bx.bottom - bx.top - lh) / 2;
                 // icon: the file's own (exe/lnk) or its type's, centered in an 18px box
@@ -6507,7 +7116,7 @@ impl Ui {
                 // icon sits at the near edge of the Name column in reading order: the column's left in LTR,
                 // its right in RTL (the column itself is already mirrored there by `cols()`/`col_positions`).
                 let icon_x = if self.rtl { cols[0].1 - self.px(18) } else { cols[0].0 };
-                if let Some((bmp, w, h)) = pic {
+                if let (Some((bmp, w, h)), None) = (pic, checked) {
                     let bs = self.px(18);
                     let (x, y) = (icon_x + (bs - w) / 2, bx.top + (bx.bottom - bx.top - h) / 2);
                     self.cl.bitmap(&bmp, &RECT { left: x, top: y, right: x + w, bottom: y + h }, fade);
@@ -6517,7 +7126,7 @@ impl Ui {
                 }
                 if let Some(t) = &texts {
                     let name_x = if self.rtl { cols[0].0 } else { cols[0].0 + self.px(26) };
-                    let x = [name_x, cols[1].0, cols[2].0, cols[3].0, cols[4].0];
+                    let x: [i32; NCOL] = std::array::from_fn(|k| if k == 0 { name_x } else { cols[k].0 });
                     for (k, t) in t.iter().enumerate().filter(|&(k, _)| k == 0 || cols[k].1 > cols[k].0) {
                         self.cl.text_a(t, x[k], ty, if k == 0 { color } else { theme().muted }, fade);
                     }
@@ -6539,6 +7148,20 @@ impl Ui {
             self.cl.circle_line(x, y, rad(13.0), theme().muted, 1.0);
             self.cl.chevron(x, y - rad(5.0), rad(4.0), false, theme().text, rad(1.5));
             self.cl.chevron(x, y + rad(5.0), rad(4.0), true, theme().text, rad(1.5));
+        }
+        // what Ctrl+Z / Ctrl+Y just did: a pill at the foot, its kind's dot (as in History), rising in and fading
+        if let (Some((s, c, _)), Some(a)) = (&self.pill, self.pill_a()) {
+            let f = &self.gfx.f.reg;
+            let (h, dot, pad) = (self.px(30), self.px(8), self.px(12));
+            let tw = self.gfx.width(s, f).min(wd - self.px(80)).max(1);
+            let w = pad + dot + self.px(8) + tw + pad + self.px(2);
+            let top = ht - h - self.px(16) + ((1.0 - a) * self.px(6) as f32) as i32;
+            let r = RECT { left: (wd - w) / 2, top, right: (wd - w) / 2 + w, bottom: top + h };
+            self.cl.rrect_a(&r, h as f32 / 2.0, Some(theme().card), Some(theme().line), a);
+            self.cl.circle((r.left + pad + dot / 2) as f32, (r.top + h / 2) as f32, dot as f32 / 2.0, *c, a);
+            if let Some(t) = self.gfx.layout(&s.encode_utf16().collect::<Vec<_>>(), f, tw as f32, lh as f32) {
+                self.cl.text_a(&t, r.left + pad + dot + self.px(8), r.top + (h - lh) / 2, theme().text, a);
+            }
         }
         // scrollbar
         if let Some((top, len)) = self.sb_thumb() {
@@ -6573,9 +7196,19 @@ impl Ui {
             SetFocus(self.list);
             SetCapture(self.list);
         }
+        let ticked = self.item_at(x, y).filter(|&i| self.check_box(i).is_some_and(|r| inside(&r, x, y))); // before hover goes
         self.hover = None;
         self.set_tip();
         match self.item_at(x, y) {
+            Some(i) if ticked == Some(i) => {
+                self.click(i, true, false);
+            }
+            Some(i) if !ctrl && !shift && self.group_rows(i).is_some() => {
+                let (a, b) = self.group_rows(i).unwrap_or((i, i));
+                let mut s = Sel::default();
+                s.add(a, b);
+                self.set_sel(s, Some(i), Some(Some(a)));
+            }
             Some(i) => {
                 let mut defer = false;
                 let again = !ctrl && !shift && self.sel.count() == 1 && self.sel.has(i) && inside(&self.name_box(i), x, y);
@@ -7257,6 +7890,13 @@ fn menu_radius(scale: f64) -> i32 {
     (6.0 * scale).round() as i32
 }
 
+/// How long a path part's press takes to fade once let go, in seconds.
+const PRESS_FADE: f32 = 0.18;
+/// The undo pill, in seconds: easing in, shown until, then fading for.
+const PILL_IN: f32 = 0.15;
+const PILL_SHOW: f32 = 2.2;
+const PILL_FADE: f32 = 0.3;
+
 /// `a` moved a fraction `t` of the way to `b` (0xRRGGBB).
 fn mix(a: u32, b: u32, t: f32) -> u32 {
     (0..3).map(|k| k * 8).fold(0, |c, sh| {
@@ -7280,7 +7920,7 @@ fn paint_menu(m: &mut Menu, h: HWND) {
     cv.clear(theme().card);
     let edge = RECT { left: 0, top: 0, right: l.rect.right - l.rect.left, bottom: l.rect.bottom - l.rect.top };
     cv.rrect(&edge, menu_radius(s) as f32, None, Some(mix(theme().line, theme().muted, 0.35)));
-    // a searchable menu's search box (only the language list's: hence its placeholder), with a caret after the text
+    // a searchable menu's search box (the language list's, a long folder list's), with a caret after the text
     if let (Some((a, _)), Some((f, _))) = (l.list, m.find.as_ref()) {
         let b = RECT { left: a.left, top: a.top - px(32), right: a.right, bottom: a.top - px(6) };
         cv.rrect(&b, (4.0 * s) as f32, Some(theme().bg), Some(mix(theme().line, theme().accent, 0.5)));
@@ -7291,7 +7931,7 @@ fn paint_menu(m: &mut Menu, h: HWND) {
             cv.fill(&RECT { left: at(sa), top: ty, right: at(sb), bottom: ty + g.f.lh }, theme().accent, 0.35);
         }
         if f.q.is_empty() {
-            put(g, cv, t("lang.search"), &g.f.reg, x + px(2), ty, theme().muted);
+            put(g, cv, t("menubar.search"), &g.f.reg, x + px(2), ty, theme().muted);
         } else {
             put(g, cv, &f.q, &g.f.reg, x, ty, theme().text);
         }
@@ -7344,6 +7984,8 @@ unsafe fn confirm(owner: HWND, text: &str) -> bool {
 thread_local! {
     /// The rename field over an item, and the path it renames.
     static RENAMING: RefCell<Option<(HWND, String)>> = const { RefCell::new(None) };
+    // the rest of a selection renamed with it: each to the typed name and a number, as Explorer's
+    static RENAME_ALL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// An item to select once the list shows it (a rename's new name, a new folder), whether to rename it then, and
     /// until when to keep looking.
     static LISTED: RefCell<Option<(String, bool, Instant)>> = const { RefCell::new(None) };
@@ -7683,8 +8325,9 @@ unsafe fn start_rename() {
         let i = u.focus.filter(|&i| u.sel.has(i)).or_else(|| u.sel.iter().next())?;
         u.show_row(i);
         u.ensure(i / PG);
-        let row = u.get(i)?;
-        Some((u.list, row.path.clone(), row.is_dir, u.name_box(i)))
+        let (path, is_dir) = u.get(i).filter(|r| !r.head).map(|r| (r.path.clone(), r.is_dir))?;
+        RENAME_ALL.set(if u.sel.count() > 1 { u.sel_paths().into_iter().filter(|p| *p != path).collect() } else { Vec::new() });
+        Some((u.list, path, is_dir, u.name_box(i)))
     }) else {
         return;
     };
@@ -7699,8 +8342,55 @@ unsafe fn start_rename() {
     }
 }
 
+/// A selection renamed together: `name (1)`, `name (2)`… in list order from the one typed over, each keeping its
+/// own extension, as Explorer does. A number already taken is skipped.
+unsafe fn rename_all(name: &str, paths: Vec<String>) {
+    let exact = crate::infrastructure::fileops::exact;
+    let to = numbered(name, &paths, |p| exact(p).exists());
+    preview::release(&paths);
+    let (mut done, mut err) = (Vec::new(), None);
+    for (p, to) in paths.iter().zip(to) {
+        match std::fs::rename(exact(p), exact(&to)) {
+            Ok(()) => done.push((to, p.clone())),
+            Err(e) => err = Some(e),
+        }
+    }
+    let msg = match err {
+        Some(e) => t("status.failed").replace("{e}", &e.to_string()),
+        None => t("status.renamed").replace("{name}", &done.first().map_or(String::new(), |d| d.0.rsplit('\\').next().unwrap_or("").to_string())),
+    };
+    if let Some((first, _)) = done.first() {
+        LISTED.set(Some((first.clone(), false, Instant::now() + Duration::from_secs(10))));
+        did(Undo::Moved(done));
+    }
+    with(|u| {
+        u.flash(msg);
+        u.relist_soon();
+    });
+}
+/// The new names of `paths` renamed together to `name` (see `rename_all`), skipping names `taken` says are in use.
+fn numbered(name: &str, paths: &[String], taken: impl Fn(&str) -> bool) -> Vec<String> {
+    let path = std::path::Path::new;
+    let ext = |p: &str| if path(p).is_dir() { String::new() } else { path(p).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default() };
+    // the typed name with the first one's extension still on: the base is without it
+    let first = ext(&paths[0]);
+    let base = name.strip_suffix(first.as_str()).filter(|b| !first.is_empty() && !b.is_empty()).unwrap_or(name);
+    let mut n = 1;
+    paths
+        .iter()
+        .map(|p| loop {
+            let to = path(p).with_file_name(format!("{base} ({n}){}", ext(p))).to_string_lossy().into_owned();
+            n += 1;
+            if !taken(&to) || to.eq_ignore_ascii_case(p) {
+                break to;
+            }
+        })
+        .collect()
+}
+
 unsafe fn end_rename(keep: bool) {
     let Some((edit, path)) = RENAMING.take() else { return };
+    let rest = RENAME_ALL.take();
     let n = GetWindowTextLengthW(edit);
     let mut b = vec![0u16; n as usize + 1];
     GetWindowTextW(edit, b.as_mut_ptr(), n + 1);
@@ -7718,6 +8408,9 @@ unsafe fn end_rename(keep: bool) {
     let from = std::path::Path::new(&path);
     if !keep || name.is_empty() || from.file_name().is_some_and(|n| n.to_string_lossy() == name) {
         return;
+    }
+    if !rest.is_empty() {
+        return rename_all(&name, std::iter::once(path).chain(rest).collect());
     }
     let to = from.with_file_name(&name);
     // never over another file (Windows' rename replaces it, unrecoverably); a change of case only is the same file
@@ -7744,12 +8437,20 @@ unsafe fn act(a: Act) {
         Act::Refresh => return with(|u| u.run(true)).unwrap_or(()),
         Act::SelectAll => return with(|u| u.select_all()).unwrap_or(()),
         Act::Undo => return undo(),
+        Act::Redo => return redo(),
         Act::History => return with(|u| u.main).map_or((), hist::open),
         Act::View(size) => return with(|u| u.reshape(size > 0, if size > 0 { size } else { u.size })).unwrap_or(()),
-        Act::Sort(_) | Act::Desc(_) => {
+        Act::Sort(_) | Act::Desc(_) | Act::Group(_) => {
             with(|u| {
                 match a {
                     Act::Sort(k) => u.args.sort = k.into(),
+                    Act::Group(k) => {
+                        u.grouped = !k.is_empty();
+                        if u.grouped {
+                            u.args.sort = k.into();
+                        }
+                        u.save_settings();
+                    }
                     _ => u.args.dir = if matches!(a, Act::Desc(true)) { "desc" } else { "asc" }.into(),
                 }
                 u.resort();
@@ -7762,6 +8463,22 @@ unsafe fn act(a: Act) {
                 Some(Some(dir)) => with(|u| u.find_dupes(&dir)),
                 _ => with(|u| u.flash(t("status.no_folder").into())),
             };
+            return;
+        }
+        Act::PasteLink => {
+            let Some(Some(dir)) = with(|u| u.here()) else {
+                with(|u| u.flash(t("status.no_folder").into()));
+                return;
+            };
+            let made = make_links(&shell::clipboard_get().map(|c| c.0).unwrap_or_default(), &dir);
+            let n = made.len();
+            if n > 0 {
+                did(Undo::Made(made));
+            }
+            with(|u| {
+                u.relist_soon();
+                u.flash(t("status.copied").replace("{n}", &plural(n)));
+            });
             return;
         }
         Act::Paste | Act::NewFolder | Act::HereProps => {
@@ -7822,6 +8539,25 @@ unsafe fn act(a: Act) {
                 t("status.clipboard_busy").into()
             }
         }
+        Act::Hash(k) => {
+            // the files' only (a folder has none), worked out away from the window: a big file takes a while
+            let files: Vec<String> = paths.into_iter().filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file())).collect();
+            if files.is_empty() {
+                return;
+            }
+            let to = main as usize;
+            std::thread::spawn(move || {
+                let one = files.len() == 1;
+                // several: one "checksum  name" line each, as sha256sum writes them
+                let lines: Vec<String> = files.iter().filter_map(|f| {
+                    let hex = crate::hashcache::hash_hex(f, k)?;
+                    Some(if one { hex } else { format!("{hex}  {}", std::path::Path::new(f).file_name()?.to_string_lossy()) })
+                }).collect();
+                PostMessageW(to as HWND, WM_HASHED, k, Box::into_raw(Box::new(lines.join("
+"))) as isize);
+            });
+            t("status.hashing").replace("{alg}", HASHES[k])
+        }
         Act::Del | Act::DelNow => {
             let recycle = matches!(a, Act::Del);
             if !confirm(main, &t(if recycle { "confirm.recycle" } else { "confirm.delete_now" }).replace("{n}", &plural(n))) {
@@ -7851,6 +8587,20 @@ unsafe fn act(a: Act) {
         _ => return, // the ones above, with no selection needed
     };
     with(|u| u.flash(msg));
+}
+
+/// A shortcut in `dest` to each of `files`, named "x - Shortcut" (a free name, as Explorer picks one: saving over a
+/// shortcut already there would lose it, and undo would then delete it). The ones made.
+fn make_links(files: &[String], dest: &str) -> Vec<String> {
+    files
+        .iter()
+        .filter_map(|f| {
+            let name = std::path::Path::new(f).file_stem()?.to_string_lossy().into_owned();
+            let base = format!("{}\\{name} - Shortcut", dest.trim_end_matches('\\'));
+            let lnk = (1..).map(|i| if i == 1 { format!("{base}.lnk") } else { format!("{base} ({i}).lnk") }).find(|l| !std::path::Path::new(l).exists())?;
+            shell::make_link(f, &lnk).then_some(lnk)
+        })
+        .collect()
 }
 
 /// The clipboard's text, if it holds some.
@@ -7923,6 +8673,127 @@ unsafe fn context_menu(list: HWND, l: LPARAM) {
     };
     UpdateWindow(list);
     explorer_menu(paths, bg, extras, acts, x, y);
+}
+
+/// Right-click on the list's column headers: which columns show, as in Explorer (Name always does).
+/// Back's (or Forward's) right-click: the places it goes to, nearest first, as Explorer's. ponytail: the last 15.
+unsafe fn hist_menu(main: HWND, x: i32, y: i32, back: bool) {
+    let Some(steps) = with(|u| u.hist_steps(back)) else { return };
+    let items: Vec<_> = steps.iter().take(15).map(|q| (place_name(q), String::new(), false)).collect();
+    if items.is_empty() {
+        return;
+    }
+    let mut p = POINT { x, y };
+    ClientToScreen(main, &mut p);
+    if let Some(k) = popup(main, p.x, p.y, p.y, 0, false, items, false) {
+        with(|u| u.go_hist_by(back, k + 1));
+    }
+}
+
+/// The address's first part, before a drive's path: This PC (its list's word, see `LISTS`).
+const PC: &str = "pc:";
+
+/// A path part's name: the folder's, a drive's letter (`C:`), a share's `\\server\share`.
+fn crumb_label(d: &str) -> String {
+    if d == PC {
+        return t("side.this_pc").into();
+    }
+    let d = d.trim_end_matches('\\');
+    match d.strip_prefix(r"\\") {
+        Some(s) if s.matches('\\').count() <= 1 => d.to_string(),
+        _ => d.rsplit('\\').next().unwrap_or(d).to_string(),
+    }
+}
+
+/// Path part `k`'s menu: the folders in it (the `…` part's: those folded into it). While it's open, pointing at
+/// another part switches to that one's menu, as the menu bar does.
+unsafe fn crumb_popup(main: HWND, mut k: usize) {
+    loop {
+        SWITCH.with(|s| s.set(None));
+        let Some(cs) = with(|u| u.crumbs()) else { return };
+        let Some((r, c, d)) = cs.get(k).cloned() else { break };
+        with(|u| {
+            u.crumb_hot = Some((k, !d.is_empty())); // the open one stays lit
+            InvalidateRect(main, &u.search_box, 0);
+        });
+        let others = cs.iter().enumerate().filter(|&(i, _)| i != k).map(|(i, (r, c, _))| {
+            let (mut a, mut b) = (POINT { x: r.left, y: r.top }, POINT { x: c.right.max(r.right), y: r.bottom });
+            ClientToScreen(main, &mut a);
+            ClientToScreen(main, &mut b);
+            (RECT { left: a.x, top: a.y, right: b.x, bottom: b.y }, i)
+        });
+        BAR.with(|b| *b.borrow_mut() = others.collect());
+        match d.is_empty() {
+            true => folded_menu(main, r),
+            false => crumb_menu(main, &d, c),
+        }
+        BAR.with(|b| b.borrow_mut().clear());
+        match SWITCH.with(|s| s.take()) {
+            Some(next) => k = next,
+            None => break,
+        }
+    }
+    with(|u| {
+        u.crumb_hot = None;
+        InvalidateRect(main, &u.search_box, 0);
+    });
+}
+
+/// The `…` part: the folders folded into it, nearest first.
+unsafe fn folded_menu(main: HWND, r: RECT) {
+    let Some(dirs) = with(|u| u.crumbs_folded()) else { return };
+    let (mut p, mut top) = (POINT { x: r.left, y: r.bottom }, POINT { x: r.left, y: r.top });
+    ClientToScreen(main, &mut p);
+    ClientToScreen(main, &mut top);
+    let items = dirs.iter().map(|d| (crumb_label(d), String::new(), false)).collect();
+    if let Some(k) = popup(main, p.x, p.y, top.y, 0, false, items, false) {
+        with(|u| u.crumb_go(&dirs[k]));
+    }
+}
+
+/// A path part's ›: the folders in it (This PC's: the drives), to go into one (with a box to find one by name
+/// when there are many).
+unsafe fn crumb_menu(main: HWND, dir: &str, r: RECT) {
+    use std::os::windows::fs::MetadataExt;
+    let subs: Vec<(String, String)> = if dir == PC {
+        side::drive_roots()
+    } else {
+        let hidden = with(|u| u.args.hidden).unwrap_or(false);
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.metadata().is_ok_and(|m| m.is_dir() && (hidden || m.file_attributes() & 0x2 == 0)))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort_by_cached_key(|n| crate::application::index::NameKey(n.to_lowercase()));
+        names.into_iter().map(|n| (format!("{}\\{n}", dir.trim_end_matches('\\')), n)).map(|(d, n)| (n, d)).collect()
+    };
+    if subs.is_empty() {
+        return;
+    }
+    let (mut p, mut top) = (POINT { x: r.left, y: r.bottom }, POINT { x: r.left, y: r.top });
+    ClientToScreen(main, &mut p);
+    ClientToScreen(main, &mut top);
+    let items = subs.iter().map(|n| (n.0.clone(), String::new(), false)).collect();
+    if let Some(k) = popup(main, p.x, p.y, top.y, 0, false, items, subs.len() > 15) {
+        with(|u| u.browse_to(&subs[k].1));
+    }
+}
+
+unsafe fn col_menu(main: HWND, x: i32, y: i32) {
+    let Some(off) = with(|u| u.col_off) else { return };
+    let items = col_defs()[1..].iter().enumerate().map(|(k, c)| (c.0.to_string(), String::new(), off & (1 << (k + 1)) == 0)).collect();
+    let mut p = POINT { x, y };
+    ClientToScreen(main, &mut p);
+    let Some(k) = popup(main, p.x, p.y, p.y, 0, true, items, false) else { return };
+    with(|u| {
+        u.col_off ^= 1 << (k + 1);
+        u.col_gen += 1;
+        u.layout();
+        u.invalidate_all();
+        u.save_settings();
+    });
 }
 
 /// The filter and grid sort dropdowns: the options under the button (over it, in the status bar), the
@@ -8045,6 +8916,7 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
         ],
         1 => vec![
             (t("menu.undo").into(), "Ctrl+Z".into(), false),
+            (t("menu.redo").into(), "Ctrl+Y".into(), false),
             (format!("{}…", t("menu.history")), "Ctrl+H".into(), false),
             sep(),
             (t("menu.copy").into(), "Ctrl+C".into(), false),
@@ -8073,6 +8945,8 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
                 (t("menu.show_ext").into(), String::new(), u.show_ext),
                 (t("menu.folder_color").into(), String::new(), u.folder_color),
                 (t("menu.show_system").into(), String::new(), u.args.system),
+                (t("menu.checks").into(), String::new(), u.checks),
+                (t("menu.pills").into(), String::new(), u.pills),
             ]
         })
         .unwrap_or_default(),
@@ -8087,6 +8961,8 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
                 (t("toolbar.content").into(), String::new(), u.args.content),
                 sep(),
                 (t("toolbar.timestamps").into(), "Alt+T".into(), u.timestamps),
+                sep(),
+                (t("menu.type_search").into(), String::new(), u.type_search),
             ]
         })
         .unwrap_or_default(),
@@ -8110,14 +8986,15 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
             PostMessageW(main, WM_CLOSE, 0, 0);
         }
         (1, 0) => act(Act::Undo),
-        (1, 1) => hist::open(main),
-        (1, 3) => act(Act::Copy),
-        (1, 4) => act(Act::Cut),
-        (1, 6) => act(Act::SelectAll),
-        (1, 7) => {
+        (1, 1) => act(Act::Redo),
+        (1, 2) => hist::open(main),
+        (1, 4) => act(Act::Copy),
+        (1, 5) => act(Act::Cut),
+        (1, 7) => act(Act::SelectAll),
+        (1, 8) => {
             with(|u| u.set_sel(Sel::default(), u.focus, Some(None)));
         }
-        (1, 8) => {
+        (1, 9) => {
             with(|u| u.invert_sel());
         }
         (2, 0 | 1) => {
@@ -8146,6 +9023,19 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
                 u.args.system = !u.args.system;
                 u.save_settings();
                 u.run(false);
+            });
+        }
+        (2, 17) => {
+            with(|u| {
+                u.checks = !u.checks;
+                u.save_settings();
+                u.invalidate_all();
+            });
+        }
+        (2, 18) => {
+            with(|u| {
+                u.pills = !u.pills;
+                u.save_settings();
             });
         }
         (2, 14) => {
@@ -8194,6 +9084,12 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
                 crate::datestore::set_enabled(u.timestamps);
                 u.save_settings();
                 u.run(false);
+            });
+        }
+        (3, 10) => {
+            with(|u| {
+                u.type_search = !u.type_search;
+                u.save_settings();
             });
         }
         (4, 0) => drop_menu(main, Hit::Lang),
@@ -8333,6 +9229,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
                     InvalidateRect(h, null(), 0); // EN_SETFOCUS: the box's focus ring
                 }
                 0x0200 => {
+                    with(|u| u.cook_box(false)); // left: the path's parts again
                     InvalidateRect(h, null(), 0); // EN_KILLFOCUS: the box's focus ring
                 }
                 _ => {}
@@ -8341,6 +9238,14 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
         }
         WM_TIMER => {
             match wp {
+                T_COPIED => {
+                    KillTimer(h, T_COPIED);
+                    with(|u| {
+                        u.copied = false;
+                        u.place_edit();
+                        InvalidateRect(h, &u.search_box, 0);
+                    });
+                }
                 T_TYPE => {
                     KillTimer(h, T_TYPE);
                     with(|u| {
@@ -8364,6 +9269,10 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
                 T_FLASH => {
                     KillTimer(h, T_FLASH);
                     InvalidateRect(h, null(), 0);
+                }
+                T_PILL => {
+                    KillTimer(h, T_PILL);
+                    with(|u| InvalidateRect(u.list, null(), 0)); // its fade's first frame: `step_ui` the rest
                 }
                 T_THUMB => {
                     KillTimer(h, T_THUMB);
@@ -8454,6 +9363,17 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             with(|u| u.repaint_theme());
             return 0;
         }
+        // switched away from and back: the keys go where they went before (the search box, the list, a name being
+        // edited), not to the window itself, where no shortcut is heard (Windows' default)
+        WM_ACTIVATE => {
+            if wp & 0xFFFF == WA_INACTIVE as usize {
+                LAST_FOCUS.set(GetFocus());
+            } else if let Some(edit) = with(|u| u.edit) {
+                let was = LAST_FOCUS.get();
+                SetFocus(if !was.is_null() && IsChild(h, was) != 0 && IsWindowVisible(was) != 0 { was } else { edit });
+            }
+            return 0;
+        }
         WM_TABS_IN => {
             let json = *Box::from_raw(l as *mut String);
             with(|u| {
@@ -8481,6 +9401,18 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
         }
         dnd::WM_DROPPED => {
             dnd::dropped(l);
+            return 0;
+        }
+        WM_HASHED => {
+            let text = *Box::from_raw(l as *mut String);
+            let msg = if text.is_empty() {
+                t("status.failed").replace("{e}", HASHES[wp])
+            } else if clip_text(h, &text) {
+                t("status.hash_copied").replace("{alg}", HASHES[wp])
+            } else {
+                t("status.clipboard_busy").into()
+            };
+            with(|u| u.flash(msg));
             return 0;
         }
         WM_CLOSE => {
@@ -8528,6 +9460,18 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
         }
         WM_LBUTTONDOWN => {
             let (x, y) = xy(l);
+            // a part of the listed folder's path: that folder; the › after it: a menu of the folders in it
+            if let Some(Some((k, chev, d, r))) = with(|u| u.crumb_at(x, y)) {
+                match d.is_empty() || chev {
+                    true => crumb_popup(h, k),
+                    false => {
+                        with(|u| u.crumb_press = Some((d, Instant::now(), true)));
+                        InvalidateRect(h, &r, 0);
+                        SetCapture(h);
+                    }
+                }
+                return 0;
+            }
             // a tab, a pane's caption or a gap between panes: held, it may be dragged
             if with(|u| u.press_main(x, y)) == Some(true) {
                 return 0;
@@ -8590,6 +9534,14 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             });
             if let Some((r, k)) = switch {
                 help::open(h, k, r);
+                return 0;
+            }
+            if with(|u| u.hits.iter().any(|(r, k)| matches!(k, Hit::Col(..) | Hit::ColEdge(..)) && inside(r, x, y))) == Some(true) {
+                col_menu(h, x, y);
+                return 0;
+            }
+            if let Some(back) = with(|u| u.hits.iter().find(|(r, k)| matches!(k, Hit::Back | Hit::Fwd) && inside(r, x, y)).map(|k| k.1 == Hit::Back)).flatten() {
+                hist_menu(h, x, y, back);
                 return 0;
             }
             if main_menu(h, x, y) {
@@ -8663,6 +9615,11 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
                 return 0;
             }
             with(|u| {
+                let ch = u.crumb_at(x, y).map(|c| (c.0, c.1));
+                if ch != u.crumb_hot {
+                    u.crumb_hot = ch;
+                    InvalidateRect(h, &u.search_box, 0);
+                }
                 let hot = u.hits.iter().find(|(r, _)| inside(r, x, y)).map(|h| h.1).filter(|h| *h != Hit::Search && (*h != Hit::CopyPath || u.here().is_some()));
                 let seg = match hot {
                     Some(Hit::Tab(k)) => u.seg_rs.borrow().iter().find(|s| s.0 == k && inside(&s.1, x, y)).map(|s| (k, s.2)),
@@ -8684,10 +9641,30 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             with(|u| {
                 u.hot = None;
                 u.seg_hot = None;
+                if u.crumb_hot.take().is_some() {
+                    InvalidateRect(h, &u.search_box, 0);
+                }
                 u.set_toolbar_tip();
                 u.card_close();
             });
             InvalidateRect(h, null(), 0);
+            return 0;
+        }
+        // a path part let go of: its folder, if still over it; the press fades either way
+        WM_LBUTTONUP | WM_CAPTURECHANGED if with(|u| u.crumb_press.as_ref().is_some_and(|p| p.2)) == Some(true) => {
+            let (x, y) = xy(l);
+            let go = with(|u| {
+                let d = u.crumb_press.take()?.0;
+                u.crumb_press = Some((d.clone(), Instant::now(), false));
+                u.crumb_at(x, y).filter(|c| m == WM_LBUTTONUP && c.2 == d && !c.1).map(|c| c.2)
+            })
+            .flatten();
+            if m == WM_LBUTTONUP {
+                ReleaseCapture();
+            }
+            if let Some(d) = go {
+                with(|u| u.crumb_go(&d));
+            }
             return 0;
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED if with(|u| u.split.is_some()) == Some(true) => {
@@ -8871,7 +9848,7 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
                 withp(h, |u| u.ldown(x, y)); // a second press on the scrollbar pages again
                 return 0;
             }
-            if let Some(Some((p, dir))) = withp(h, |u| u.item_at(x, y).and_then(|i| u.get(i)).map(|r| (r.path.clone(), r.is_dir))) {
+            if let Some(Some((p, dir))) = withp(h, |u| u.item_at(x, y).and_then(|i| u.get(i)).filter(|r| !r.head).map(|r| (r.path.clone(), r.is_dir))) {
                 // a folder with Ctrl: in a new tab; with Shift: in a pane beside this one
                 match (dir, key_down(VK_CONTROL), key_down(VK_SHIFT)) {
                     (true, true, _) => {
@@ -8982,8 +9959,14 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
             SetCursor(LoadCursorW(null_mut(), IDC_SIZENS));
             return 1;
         }
+        WM_CHAR if wp >= 32 && wp != 0x7F && withp(h, |u| u.type_search) == Some(false) => {
+            if let Some(c) = char::from_u32(wp as u32) {
+                withp(h, |u| u.jump(c));
+            }
+            return 0;
+        }
         WM_CHAR if wp >= 32 && wp != 0x7F => { // (0x7F: Ctrl+Backspace, not a letter)
-            // typing while the list has focus goes to the search box, whatever is selected:
+            // with View > Type in the list to search, typing while the list has focus goes to the search box:
             //  - All / a search: at the end of what's there
             //  - a folder listing (`child:"D"`): after it, as a word narrowing that folder (not descending into subfolders)
             //  - Home, Recent, This PC… (`home:` takes no words): replaces it, so it becomes a search of everything
@@ -8991,7 +9974,7 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
                 return 0;
             };
             if list {
-                SetWindowTextW(edit, wz("").as_ptr());
+                withp(h, |u| u.set_box(""));
             }
             SetFocus(edit);
             let n = GetWindowTextLengthW(edit);
@@ -9284,22 +10267,97 @@ mod tests {
         assert!(m.height <= (2 * g.f.lh) as f32 + 0.5, "{} lines, {} px", m.lineCount, m.height);
     }
 
+    /// The widths for Size, Type, Modified, with Created, Accessed and Attributes hidden (as at first).
+    fn three(s: i32, t: i32, m: i32) -> [i32; NCOL - 2] {
+        [s, t, m, 70, 70, 60]
+    }
+
     #[test]
     fn fit_cols_packs_flex_then_fixed_left_to_right() {
         // width 1000, pad 10, gap 10, fixed 150/100/100: content = 1000-20-40 = 940; Name and Path split 940-350
-        let v = fit_cols(1000, 10, 10, 0.5, [150, 100, 100], 100, 50, false);
-        assert_eq!(v, [(10, 305), (315, 610), (620, 770), (780, 880), (890, 990)]);
+        let v = fit_cols(1000, 10, 10, 0.5, three(150, 100, 100), COLS_OFF, 100, 50, false);
+        assert_eq!(v[..5], [(10, 305), (315, 610), (620, 770), (780, 880), (890, 990)]);
+        assert!(v[5..].iter().all(|c| c.0 == c.1), "the hidden ones are out: {v:?}");
         // columns are contiguous, gapped by exactly `gap`, and stay inside [pad, width-pad]
-        for w in v.windows(2) {
+        for w in v[..5].windows(2) {
             assert_eq!(w[1].0 - w[0].1, 10);
         }
     }
 
     #[test]
+    fn a_selection_renamed_together_is_numbered_keeping_each_extension() {
+        let paths: Vec<String> = [r"C:\x\a.jpg", r"C:\x\b.png", r"C:\x\c"].map(String::from).to_vec();
+        let taken = |p: &str| p == r"C:\x\Trip (2).png";
+        assert_eq!(numbered("Trip.jpg", &paths, taken), [r"C:\x\Trip (1).jpg", r"C:\x\Trip (3).png", r"C:\x\Trip (4)"]);
+        assert_eq!(numbered("Trip", &paths, |_| false), [r"C:\x\Trip (1).jpg", r"C:\x\Trip (2).png", r"C:\x\Trip (3)"]);
+    }
+
+    #[test]
+    fn a_query_splits_into_its_folder_and_its_words() {
+        assert_eq!(split_scope(r#"child:"C:\x y" report 2024"#), (r#"child:"C:\x y""#, "report 2024"));
+        assert_eq!(split_scope(r#"descendant:"\\nas\p""#), (r#"descendant:"\\nas\p""#, ""));
+        assert_eq!(split_scope(r#"dupe: descendant:"C:\x""#), ("", r#"dupe: descendant:"C:\x""#));
+        assert_eq!(split_scope("report"), ("", "report"));
+        assert_eq!(parent_dir(r"C:\x\y"), Some(r"C:\x"));
+        assert_eq!(parent_dir(r"C:"), None);
+        assert_eq!(parent_dir(r"\\nas\p"), None);
+    }
+
+    #[test]
+    fn a_path_part_is_named_as_explorer_names_it() {
+        assert_eq!(crumb_label(r"C:\"), "C:");
+        assert_eq!(crumb_label(r"C:\Users\frenc"), "frenc");
+        assert_eq!(crumb_label(r"\\nas\photos"), r"\\nas\photos");
+        assert_eq!(crumb_label(r"\\nas\photos\2024"), "2024");
+    }
+
+    #[test]
+    fn group_headings_sit_between_the_items() {
+        // groups starting at items 0 and 3: rows H a b c H d e
+        let heads = [0, 4];
+        let rows: Vec<_> = (0..7).map(|d| back(&heads, d)).collect();
+        assert_eq!(rows, [Err(0), Ok(0), Ok(1), Ok(2), Err(1), Ok(3), Ok(4)]);
+        assert_eq!(back_range(&heads, 0, 6), Some((0, 4)));
+        assert_eq!(back_range(&heads, 3, 5), Some((2, 3)));
+        assert_eq!(back_range(&heads, 4, 4), None);
+        assert_eq!(back_range(&heads, 0, 0), None);
+    }
+
+    #[test]
+    fn dates_group_as_explorer_names_them() {
+        use chrono::TimeZone;
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 10, 15, 0, 0).unwrap(); // a Thursday
+        let at = |y, m, d| chrono::Local.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap().timestamp_millis();
+        let g = |ms| date_group(ms, now);
+        assert_eq!(g(at(2026, 12, 10)), "help.today");
+        assert_eq!(g(at(2026, 12, 9)), "help.yesterday");
+        assert_eq!(g(at(2026, 12, 7)), "help.this_week");
+        assert_eq!(g(at(2026, 11, 30)), "help.last_week");
+        assert_eq!(g(at(2026, 12, 1)), "help.last_week");
+        assert_eq!(g(at(2026, 11, 20)), "help.last_month");
+        assert_eq!(g(at(2026, 3, 1)), "help.this_year");
+        assert_eq!(g(at(2025, 3, 1)), "help.last_year");
+        assert_eq!(g(at(2020, 3, 1)), "group.older");
+        assert_eq!(g(0), "group.older");
+    }
+
+    #[test]
+    fn fit_cols_shows_the_columns_switched_on_and_drops_them_first() {
+        let fit = |width, off| fit_cols(width, 10, 10, 0.5, [85, 150, 150, 150, 150, 60], off, 180, 60, false);
+        let w = |v: [(i32, i32); NCOL]| v.map(|(a, b)| b - a);
+        // everything on and room for it: Created, Accessed, Attributes after Modified
+        assert_eq!(w(fit(1600, 0))[2..], [85, 150, 150, 150, 150, 60]);
+        // Path off: Name takes its room
+        assert_eq!(w(fit(1000, 0b10 | COLS_OFF)), [565, 0, 85, 150, 150, 0, 0, 0]);
+        // short of room, Attributes, Accessed and Created go before Type, Size and Modified
+        assert_eq!(w(fit(700, 0))[2..], [85, 150, 150, 0, 0, 0]);
+    }
+
+    #[test]
     fn fit_cols_rtl_mirrors_the_row_keeping_each_columns_width_and_index() {
         for width in [1000, 400] {
-            let ltr = fit_cols(width, 10, 10, 0.5, [85, 150, 150], 180, 60, false);
-            let rtl = fit_cols(width, 10, 10, 0.5, [85, 150, 150], 180, 60, true);
+            let ltr = fit_cols(width, 10, 10, 0.5, three(85, 150, 150), COLS_OFF, 180, 60, false);
+            let rtl = fit_cols(width, 10, 10, 0.5, three(85, 150, 150), COLS_OFF, 180, 60, true);
             // same widths, same reading-order (column 0 first), but the row is flush against the right edge
             for (&(a, b), &(c, d)) in ltr.iter().zip(&rtl) {
                 assert_eq!(b - a, d - c, "column width preserved under mirroring");
@@ -9310,20 +10368,20 @@ mod tests {
 
     #[test]
     fn fit_cols_gives_way_to_the_name_when_narrow() {
-        let fit = |width| fit_cols(width, 10, 10, 0.5, [85, 150, 150], 180, 60, false);
-        let w = |v: [(i32, i32); 5]| v.map(|(a, b)| b - a);
+        let fit = |width| fit_cols(width, 10, 10, 0.5, three(85, 150, 150), COLS_OFF, 180, 60, false);
+        let w = |v: [(i32, i32); NCOL]| v.map(|(a, b)| b - a);
         // Path shrinks first, then goes; Type, then Size go; Modified stays while Name has its minimum
-        assert_eq!(w(fit(1000)), [278, 277, 85, 150, 150]);
-        assert_eq!(w(fit(685)), [180, 60, 85, 150, 150]);
-        assert_eq!(w(fit(684)), [249, 0, 85, 150, 150]);
-        assert_eq!(w(fit(400)), [220, 0, 0, 0, 150]);
+        assert_eq!(w(fit(1000))[..5], [278, 277, 85, 150, 150]);
+        assert_eq!(w(fit(685))[..5], [180, 60, 85, 150, 150]);
+        assert_eq!(w(fit(684))[..5], [249, 0, 85, 150, 150]);
+        assert_eq!(w(fit(400))[..5], [220, 0, 0, 0, 150]);
         assert_eq!(fit(400)[4], (240, 390));
         // nothing left but the name, which takes the whole row
-        assert_eq!(w(fit(150)), [130, 0, 0, 0, 0]);
+        assert_eq!(w(fit(150)), [130, 0, 0, 0, 0, 0, 0, 0]);
         // never overlapping, whatever the width
         for width in (0..1200).step_by(7) {
             let v = fit(width);
-            for k in 0..4 {
+            for k in 0..NCOL - 1 {
                 assert!(v[k].1 <= v[k + 1].0, "{width}: {v:?}");
             }
         }
@@ -9331,14 +10389,19 @@ mod tests {
 
     #[test]
     fn column_resizing_trades_width_between_neighbours_and_keeps_a_minimum() {
-        let w = [300, 300, 85, 150, 150];
-        assert_eq!(col_resize(w, 0, 50, 40), [350, 250, 85, 150, 150]);
-        assert_eq!(col_resize(w, 2, 500, 40), [300, 300, 195, 40, 150]); // Type stops at the minimum
-        assert_eq!(col_resize(w, 2, -500, 40), [300, 300, 40, 195, 150]);
+        let w = [300, 300, 85, 150, 150, 0, 0, 0];
+        assert_eq!(col_resize(w, 0, 1, 50, 40), [350, 250, 85, 150, 150, 0, 0, 0]);
+        assert_eq!(col_resize(w, 2, 3, 500, 40), [300, 300, 195, 40, 150, 0, 0, 0]); // Type stops at the minimum
+        assert_eq!(col_resize(w, 2, 3, -500, 40), [300, 300, 40, 195, 150, 0, 0, 0]);
+        // across a hidden column: with the next one shown
+        assert_eq!(col_resize([300, 0, 85, 150, 150, 0, 0, 0], 0, 2, 20, 40), [320, 0, 65, 150, 150, 0, 0, 0]);
         // uneven shares: the flexible pair splits the room by it, the last one taking the rounding
-        let v = fit_cols(1000, 10, 10, 0.3, [150, 100, 0], 100, 50, false);
+        let v = fit_cols(1000, 10, 10, 0.3, three(150, 100, 0), COLS_OFF, 100, 50, false);
         assert_eq!((v[0].1 - v[0].0, v[1].1 - v[1].0), (207, 483));
-        assert_eq!(parse_cols("0.3,90,140,160"), (0.3, [90, 140, 160]));
+        assert_eq!(parse_cols("0.3,90,140,160"), (0.3, [90, 140, 160, 70, 70, 60]));
+        assert_eq!(parse_cols("0.3,90,140,160,1,2,3"), COLS_DEFAULT); // a width out of range: all the defaults
+        assert_eq!(parse_cols("0.3,90,140,160,80,81,82"), (0.3, [90, 140, 160, 80, 81, 82]));
+        assert_eq!(attr_letters(0x23), "RHA");
         assert_eq!(parse_cols("junk"), COLS_DEFAULT);
     }
 }

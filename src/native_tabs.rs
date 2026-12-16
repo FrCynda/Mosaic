@@ -788,7 +788,7 @@ impl Ui {
     /// The window's title: the tab shown's name (the taskbar and Alt+Tab show it).
     pub(super) fn title(&self) {
         super::side::current(&self.focus_q(self.cur));
-        let s = super::save::title().unwrap_or_else(|| format!("{} — Mosaic", self.tab_name(self.cur)));
+        let s = super::save::title().unwrap_or_else(|| format!("{} - Mosaic", self.tab_name(self.cur)));
         let mut b = [0u16; 512];
         let n = unsafe { GetWindowTextW(self.main, b.as_mut_ptr(), 512) };
         if String::from_utf16_lossy(&b[..n.max(0) as usize]) != s {
@@ -1035,7 +1035,7 @@ impl Ui {
                 u.args.q = q;
                 u.run(false);
                 if !u.guest {
-                    unsafe { SetWindowTextW(u.edit, wz(&u.args.q).as_ptr()) };
+                    u.set_box(&u.args.q);
                 }
             }
         });
@@ -1781,7 +1781,7 @@ impl Ui {
                 }
                 let flags: Vec<&str> = [(tb.o.pinned, "tab.pin"), (tb.o.locked, "tab.lock"), (tb.o.muted, "tab.mute"), (tb.o.live, "tab.live"), (tb.o.scope.is_some(), "tab.scope"), (tb.o.asleep.is_some(), "tab.sleep")].iter().filter(|f| f.0).map(|f| t(f.1)).collect();
                 if !flags.is_empty() {
-                    v.push(CardRow::Text(flags.join(" · ")));
+                    v.push(CardRow::Text(flags.join(" - ")));
                 }
                 v
             }

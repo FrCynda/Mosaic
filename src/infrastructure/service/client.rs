@@ -49,7 +49,7 @@ impl ServiceClient {
             Ok(Response::Content(paths)) => Ok(paths),
             // a service from before content search moved over IPC can't parse the request
             Ok(Response::Error(m)) if m.starts_with("bad request") => {
-                Err("the background service is out of date — reinstall it in Settings to search content".into())
+                Err("the background service is out of date - reinstall it in Settings to search content".into())
             }
             Ok(Response::Error(message)) => Err(message),
             Ok(_) => Err("unexpected response from service".into()),

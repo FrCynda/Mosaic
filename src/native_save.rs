@@ -210,7 +210,7 @@ unsafe fn unhide(h: HWND) {
 
 /// `h` to the front. A background process may not take the foreground on its own: it borrows the right from the
 /// window that has it, by sharing its input for a moment (measured: plain SetForegroundWindow fails half the time).
-unsafe fn front(h: HWND) {
+pub(super) unsafe fn front(h: HWND) {
     if SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
         return;
     }
@@ -598,7 +598,7 @@ fn verb(k: Kind) -> &'static str {
 
 /// "Save as — Firefox", "Open — Firefox", "Select folder — Firefox".
 pub(super) fn title() -> Option<String> {
-    pick(|p| format!("{} — {}", if p.kind == Kind::Save { t("save.title") } else { verb(p.kind) }, p.app))
+    pick(|p| format!("{} - {}", if p.kind == Kind::Save { t("save.title") } else { verb(p.kind) }, p.app))
 }
 
 /// The name box, beside the window's other controls. Firefox clicked (which would only bring its invisible

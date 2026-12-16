@@ -4,7 +4,7 @@
 /// Failures that can occur while reading a volume and constructing the index.
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
-    #[error("access denied opening {0} — run Mosaic as Administrator")]
+    #[error("access denied opening {0} - run Mosaic as Administrator")]
     AccessDenied(String),
 
     #[error("failed to open volume {volume}: OS error {code}")]

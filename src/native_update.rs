@@ -209,7 +209,7 @@ impl Dlg {
         put(g, cv, &t("update.title").replace("{v}", &self.info.version), &g.f.big, tx, self.px(18), th.text);
         let mut have = t("update.have").replace("{c}", &update::current());
         if !self.info.date.is_empty() {
-            have = format!("{have} · {}", t("update.released").replace("{d}", &self.info.date));
+            have = format!("{have} - {}", t("update.released").replace("{d}", &self.info.date));
         }
         put(g, cv, &have, &g.f.reg, tx, lay.sub, th.muted);
         // what's new: each change on its own, a green dot before it

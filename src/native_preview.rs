@@ -61,6 +61,7 @@ pub enum Target {
 
 enum Body {
     Note(&'static str),
+    Props, // the Details tab: what Explorer's details pane lists
     Picture,
     Text,
     Dir, // a folder's contents as clickable rows with icons
@@ -110,6 +111,18 @@ pub struct Preview {
     hot: Option<usize>,
     press: Option<usize>,
     tracking: bool,
+    details: bool,                 // the bar's Details tab is on (else Preview)
+    props: Vec<(String, String)>,  // Body::Props: name and value
+    bar_hot: Option<Btn>,          // the bar's button pointed at
+}
+
+/// The pane's top bar: its two tabs, then Open and Close at the far end.
+#[derive(Clone, Copy, PartialEq)]
+enum Btn {
+    Preview,
+    Details,
+    Open,
+    Close,
 }
 
 struct Entry {
@@ -315,6 +328,9 @@ pub unsafe fn create(parent: HWND, scale: f64) -> HWND {
             hot: None,
             press: None,
             tracking: false,
+            details: false,
+            props: Vec::new(),
+            bar_hot: None,
         };
         PV.with(|c| *c.borrow_mut() = Some(p));
     }
@@ -441,6 +457,33 @@ fn decode(b: &[u8], cut: bool) -> Vec<u16> {
     crate::extract::decode_str(b, cut).encode_utf16().collect()
 }
 
+/// What Explorer's details pane lists for `path`: its type's PreviewDetails properties, as the shell words them.
+unsafe fn shell_details(path: &str) -> Vec<(String, String)> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyDescription, IPropertyDescriptionList, IPropertyStore, PSFormatForDisplayAlloc, GPS_DEFAULT, PDFF_DEFAULT};
+    use windows::Win32::UI::Shell::IShellItem2;
+    // PKEY_PropList_PreviewDetails
+    let list_key = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xc9944a21_a406_48fe_8225_aec7e24c211b), pid: 8 };
+    let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem2>(&windows::core::HSTRING::from(path), None) else { return Vec::new() };
+    let (Ok(list), Ok(store)) = (item.GetPropertyDescriptionList::<IPropertyDescriptionList>(&list_key), item.GetPropertyStore::<IPropertyStore>(GPS_DEFAULT)) else { return Vec::new() };
+    let text = |p: PWSTR| {
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    };
+    (0..list.GetCount().unwrap_or(0))
+        .filter_map(|i| {
+            let d: IPropertyDescription = list.GetAt(i).ok()?;
+            let mut k = PROPERTYKEY::default();
+            d.GetPropertyKey(&mut k).ok()?;
+            let v = text(PSFormatForDisplayAlloc(&k, &store.GetValue(&k).ok()?, PDFF_DEFAULT).ok()?);
+            let n = text(d.GetDisplayName().ok()?);
+            (!v.trim().is_empty() && !n.is_empty()).then_some((n, v))
+        })
+        .collect()
+}
+
 fn clock(s: f64) -> String {
     let s = s.max(0.0) as u64;
     if s >= 3600 {
@@ -536,7 +579,13 @@ impl Preview {
             Target::File { path, name, detail } => {
                 self.title = name;
                 self.detail = detail;
-                self.open(&path)
+                if self.details {
+                    self.props = unsafe { shell_details(&path) };
+                    self.body = Body::Props;
+                    None
+                } else {
+                    self.open(&path)
+                }
             }
         };
         self.relayout();
@@ -569,6 +618,7 @@ impl Preview {
         self.pic = None;
         self.text.clear();
         self.rows.clear();
+        self.props.clear();
         self.hot = None;
         self.layout = None;
         self.scroll = 0.0;
@@ -905,7 +955,7 @@ impl Preview {
     fn rects(&self) -> (RECT, RECT) {
         let c = self.card();
         let (pad, lh) = (self.px(12), self.gfx.f.lh);
-        let top = pad + 2 * lh + self.px(10);
+        let top = self.bar_h() + pad + 2 * lh + self.px(10);
         let mut body = RECT { left: c.left + pad, top, right: (c.right - pad).max(c.left + pad + 1), bottom: (c.bottom - pad).max(top + 1) };
         let mut ctl = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         if matches!(self.body, Body::Media) {
@@ -913,6 +963,31 @@ impl Preview {
             body.bottom = (ctl.top - self.px(8)).max(body.top + 1);
         }
         (body, ctl)
+    }
+    fn bar_h(&self) -> i32 {
+        self.gfx.f.lh + self.px(20)
+    }
+    /// The bar's buttons and where they are: the tabs from the near end, Open and Close at the far end.
+    fn bar_btns(&self) -> Vec<(Btn, RECT)> {
+        let c = self.card();
+        let (h, pad, rtl) = (self.bar_h(), self.px(8), crate::i18n::rtl());
+        let (top, bottom) = (self.px(6), h - self.px(6));
+        let tab = |s: &str| self.gfx.width(s, &self.gfx.f.reg) + self.px(24);
+        let (a, b) = (tab(crate::i18n::t("preview.tab")), tab(crate::i18n::t("preview.details")));
+        let sq = bottom - top;
+        let mut v = vec![
+            (Btn::Preview, c.left + pad, a),
+            (Btn::Details, c.left + pad + a + self.px(2), b),
+            (Btn::Close, c.right - pad - sq, sq),
+            (Btn::Open, c.right - pad - 2 * sq - self.px(2), sq),
+        ];
+        if rtl {
+            v.iter_mut().for_each(|(_, x, w)| *x = c.left + c.right - *x - *w);
+        }
+        v.into_iter().map(|(k, x, w)| (k, RECT { left: x, top, right: x + w, bottom })).collect()
+    }
+    fn btn_at(&self, x: i32, y: i32) -> Option<Btn> {
+        self.bar_btns().into_iter().find(|(_, r)| inside(r, x, y)).map(|b| b.0)
     }
     fn play_btn(&self) -> RECT {
         let (_, c) = self.rects();
@@ -1166,6 +1241,16 @@ impl Preview {
         let px = |v: i32| (v as f64 * s).round() as i32;
         let rad = |v: f64| (v * s) as f32;
         let c = self.card();
+        let mid = |r: &RECT| (r.top + r.bottom - lh) / 2;
+        let glyph = |s: &str, fallback: &str, r: &RECT, c: u32| match &self.icons {
+            Some(f) => {
+                if let Some(t) = g.layout(&w(s), f, 1e4, 1e4) {
+                    let m = gfx::metrics(&t);
+                    cv.text(&t, r.left + (r.right - r.left - m.width.round() as i32) / 2, r.top + (r.bottom - r.top - m.height.round() as i32) / 2, c);
+                }
+            }
+            None => put_mid(g, cv, fallback, &g.f.reg, r, mid(r), c),
+        };
         // flush against the window's right edge: a panel, a hairline along its left (the divider strip is its own)
         cv.clear(theme().card);
         cv.fill(&RECT { left: 0, top: c.top, right: 1, bottom: c.bottom }, theme().line, 1.0);
@@ -1174,17 +1259,56 @@ impl Preview {
             let (x, y, half) = (c.left / 2, (c.top + c.bottom) / 2, (c.bottom - c.top) / 8);
             cv.rrect_a(&RECT { left: x - px(2), top: y - half, right: x + px(2), bottom: y + half }, rad(2.0), Some(theme().accent), None, self.grip);
         }
+        // the bar: Preview | Details, then Open and Close, a hairline under it
+        let bar = self.bar_h();
+        cv.fill(&RECT { left: c.left, top: bar - 1, right: c.right, bottom: bar }, theme().line, 1.0);
+        for (k, r) in self.bar_btns() {
+            let on = matches!((k, self.details), (Btn::Preview, false) | (Btn::Details, true));
+            if on || self.bar_hot == Some(k) {
+                cv.rrect(&r, rad(6.0), Some(if on { theme().sel } else { theme().row }), None);
+            }
+            let fg = if on { theme().text } else { theme().muted };
+            match k {
+                Btn::Preview => put_mid(g, cv, crate::i18n::t("preview.tab"), &g.f.reg, &r, mid(&r), fg),
+                Btn::Details => put_mid(g, cv, crate::i18n::t("preview.details"), &g.f.reg, &r, mid(&r), fg),
+                Btn::Open => glyph("\u{E8A7}", "↗", &r, fg),
+                Btn::Close => glyph("\u{E711}", "×", &r, fg),
+            }
+        }
         let bw = (body.right - body.left) as f32;
         if let Some(t) = g.layout(&w(&self.title), &g.f.semi, bw, lh as f32) {
-            cv.text(&t, body.left, px(12), theme().text);
+            cv.text(&t, body.left, bar + px(12), theme().text);
         }
-        let detail = if self.cut { format!("{} · first {} KB shown", self.detail, TEXT_MAX / 1024) } else { self.detail.clone() };
+        let detail = if self.cut { format!("{} - first {} KB shown", self.detail, TEXT_MAX / 1024) } else { self.detail.clone() };
         if let Some(t) = g.layout(&w(&detail), &g.f.reg, bw, lh as f32) {
-            cv.text(&t, body.left, px(12) + lh, theme().muted);
+            cv.text(&t, body.left, bar + px(12) + lh, theme().muted);
         }
-        let mid = |r: &RECT| (r.top + r.bottom - lh) / 2;
         match self.body {
             Body::Note(m) => put_mid(g, cv, m, &g.f.reg, &body, mid(&body), theme().muted),
+            Body::Props => {
+                // name in a column as wide as the widest (up to 40%), the value beside it, wrapped
+                cv.clip(&body);
+                let nw = self.props.iter().map(|(n, _)| g.width(n, &g.f.reg)).max().unwrap_or(0).min((body.right - body.left) * 2 / 5);
+                let vw = (body.right - body.left - nw - px(16)).max(1);
+                let rtl = crate::i18n::rtl();
+                let (nx, vx) = if rtl { (body.right - nw, body.left) } else { (body.left, body.left + nw + px(16)) };
+                let mut y = body.top;
+                for (n, v) in &self.props {
+                    if y >= body.bottom {
+                        break;
+                    }
+                    if let Some(t) = g.layout(&w(n), &g.f.reg, nw as f32, lh as f32) {
+                        cv.text(&t, nx, y, theme().muted);
+                    }
+                    let mut h = lh;
+                    if let Some(t) = g.layout(&w(v), &g.f.reg, vw as f32, 1e4) {
+                        h = h.max(gfx::metrics(&t).height.ceil() as i32);
+                        cv.text(&t, vx, y, theme().text);
+                    }
+                    y += h + px(8);
+                }
+                cv.unclip();
+            }
             Body::Text => {
                 if let Some(l) = &layout {
                     cv.clip(&body);
@@ -1266,15 +1390,6 @@ impl Preview {
         }
         if matches!(self.body, Body::Media) {
             // ▶ / ❚❚, the seek bar, the time, then the speaker (mute) and the volume
-            let glyph = |s: &str, fallback: &str, r: &RECT, c: u32| match &self.icons {
-                Some(f) => {
-                    if let Some(t) = g.layout(&w(s), f, 1e4, 1e4) {
-                        let m = gfx::metrics(&t);
-                        cv.text(&t, r.left + (r.right - r.left - m.width.round() as i32) / 2, r.top + (r.bottom - r.top - m.height.round() as i32) / 2, c);
-                    }
-                }
-                None => put_mid(g, cv, fallback, &g.f.reg, r, mid(r), c),
-            };
             let bar = |t: &RECT, f: f64| {
                 let y = (t.top + t.bottom) / 2;
                 let x = t.left + ((t.right - t.left) as f64 * f.clamp(0.0, 1.0)) as i32;
@@ -1343,7 +1458,7 @@ unsafe extern "system" fn preview_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -
         WM_MOUSELEAVE => {
             with(|p| {
                 p.tracking = false;
-                if p.hot.take().is_some() {
+                if p.hot.take().is_some() | p.bar_hot.take().is_some() {
                     InvalidateRect(p.hwnd, null(), 0);
                 }
             });
@@ -1376,6 +1491,28 @@ unsafe extern "system" fn preview_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -
         }
         WM_LBUTTONDOWN => {
             let (x, y) = xy(l);
+            // the bar's buttons act outside `with`: closing the pane and reloading it come back into it
+            match with(|p| p.btn_at(x, y)).flatten() {
+                Some(Btn::Close) => {
+                    super::toggle_preview();
+                    return 0;
+                }
+                Some(Btn::Open) => {
+                    if let Some(k) = with(|p| p.key.clone()).filter(|k| std::path::Path::new(k).exists()) {
+                        super::open_item(&k);
+                    }
+                    return 0;
+                }
+                Some(b) => {
+                    if with(|p| std::mem::replace(&mut p.details, b == Btn::Details) != p.details) == Some(true) {
+                        with(|p| p.key.clear()); // shown again, the other way
+                        SetTimer(GetParent(h), super::T_PREVIEW, 0, None);
+                        InvalidateRect(h, null(), 0);
+                    }
+                    return 0;
+                }
+                None => {}
+            }
             with(|p| {
                 p.stop_auto();
                 if p.sb_down(x, y) {
@@ -1406,11 +1543,12 @@ unsafe extern "system" fn preview_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -
                 Some(Bar::Thumb) => p.drag_thumb(y),
                 None => {
                     let hot = p.row_at(x, y);
-                    if hot != p.hot {
-                        p.hot = hot;
+                    let bar = p.btn_at(x, y);
+                    if hot != p.hot || bar != p.bar_hot {
+                        (p.hot, p.bar_hot) = (hot, bar);
                         InvalidateRect(p.hwnd, null(), 0);
                     }
-                    if hot.is_some() && !p.tracking {
+                    if (hot.is_some() || bar.is_some()) && !p.tracking {
                         p.tracking = true;
                         let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: p.hwnd, dwHoverTime: 0 };
                         TrackMouseEvent(&mut t);

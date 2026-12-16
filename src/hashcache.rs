@@ -177,6 +177,17 @@ pub fn get(path: &str) -> Option<Hashes> {
     FILES.read().as_ref()?.get(&path.to_lowercase()).map(|(_, _, h)| h.clone())
 }
 
+/// `path`'s SHA-256, SHA-1, MD5 or CRC32 (`alg` 0 to 3), in hex: read now, as the file is.
+pub fn hash_hex(path: &str, alg: usize) -> Option<String> {
+    let h = hash_file(path)?;
+    Some(match alg {
+        0 => to_hex(&h.sha256),
+        1 => to_hex(&h.sha1),
+        2 => to_hex(&h.md5),
+        _ => format!("{:08x}", h.crc32),
+    })
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -285,6 +296,18 @@ pub fn dupes_among(hits: Vec<Hit>) -> Vec<Hit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_hex_gives_each_algorithm_in_menu_order() {
+        let p = std::env::temp_dir().join("mosaic_hash_hex_test.txt");
+        std::fs::write(&p, "abc").unwrap();
+        let p = p.to_str().unwrap();
+        assert_eq!(hash_hex(p, 0).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(hash_hex(p, 1).unwrap(), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(hash_hex(p, 2).unwrap(), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(hash_hex(p, 3).unwrap(), "352441c2");
+        let _ = std::fs::remove_file(p);
+    }
 
     #[test]
     fn extract_hash_pulls_the_function_and_cleans_the_query() {
