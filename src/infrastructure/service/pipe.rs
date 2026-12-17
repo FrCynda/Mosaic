@@ -270,11 +270,12 @@ fn open(wname: &[u16]) -> Result<PipeConnection, u32> {
 /// [`Duration::ZERO`] to fail fast when no server is listening — what the GUI's
 /// startup probe and per-request calls want, so a missing/dead service degrades
 /// instantly instead of stalling the UI — or a short timeout to tolerate a
-/// server still coming up. A "pipe busy" (all instances in use) always waits
-/// briefly for a free instance, since that means the server *is* present.
+/// server still coming up. A "pipe busy" (all instances in use) waits up to two
+/// seconds for a free instance, since that means the server *is* present.
 pub fn connect(name: &str, timeout: Duration) -> io::Result<PipeConnection> {
     let wname = wide(name);
     let deadline = Instant::now() + timeout;
+    let busy_deadline = Instant::now() + timeout.max(Duration::from_secs(2));
     loop {
         match open(&wname) {
             Ok(conn) => return Ok(conn),
@@ -282,7 +283,7 @@ pub fn connect(name: &str, timeout: Duration) -> io::Result<PipeConnection> {
             // attempt once past the deadline rather than spinning forever.
             Err(ERROR_PIPE_BUSY) => {
                 unsafe { WaitNamedPipeW(wname.as_ptr(), 300) };
-                if Instant::now() >= deadline {
+                if Instant::now() >= busy_deadline {
                     return open(&wname).map_err(|c| io::Error::from_raw_os_error(c as i32));
                 }
             }

@@ -730,6 +730,8 @@ use crate::wz;
 fn lc(c: u16) -> u16 {
     if c < 128 {
         (c as u8).to_ascii_lowercase() as u16
+    } else if c == 0x131 {
+        b'i' as u16 // Turkish dotless ı, as the index folds it
     } else {
         char::from_u32(c as u32).and_then(|ch| ch.to_lowercase().next()).filter(|l| (*l as u32) < 0x10000).map_or(c, |l| l as u16)
     }
@@ -4623,6 +4625,10 @@ impl Ui {
         if !fresh && r.stamp.is_some() && r.stamp == self.version && r.total + self.gstarts.len() == self.matches && r.error.is_none() && args == self.shown {
             return;
         }
+        // a live refresh the service was too busy to answer: the rows on screen stay, the next poll asks again
+        if !fresh && r.error.as_deref().is_some_and(|e| e.starts_with("background service unavailable")) {
+            return;
+        }
         self.version = r.stamp;
         // a live refresh keeps the selection on the same files: note where they were (up to 1000 of them)
         let at = |u: &Self, i: Option<usize>| i.and_then(|i| u.get(i).map(|r| (i, r.path.clone())));
@@ -5424,7 +5430,7 @@ impl Ui {
         self.sync_scroll();
     }
     fn animating(&mut self) -> bool {
-        if self.split_x.is_some() || self.side_sized || self.grip_a != self.grip_want() || self.ui_moving() || fade_due() || themes::moving() {
+        if self.split_x.is_some() || self.side_sized || self.grip_a != self.grip_want() || self.ui_moving() || fade_due() || themes::moving() || upd::moving() {
             return true;
         }
         let mut any = false;
@@ -5479,6 +5485,7 @@ impl Ui {
             self.repaint_theme();
         }
         themes::step();
+        upd::step();
         self.step_ui();
         self.each_visible(|u| u.step_view());
     }
@@ -8892,6 +8899,7 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
         0 => vec![
             (t("menu.open").into(), "Enter".into(), false),
             (t("menu.open_folder").into(), String::new(), false),
+            (t("new.folder").into(), "Ctrl+Shift+N".into(), false), // a full list leaves no empty space to right-click
             sep(),
             (t("menu.copy_path").into(), String::new(), false),
             (t("menu.properties").into(), String::new(), false),
@@ -8965,10 +8973,11 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
     match (menu, k) {
         (0, 0) => act(Act::Open),
         (0, 1) => act(Act::Reveal),
-        (0, 3) => act(Act::Path),
-        (0, 4) => act(Act::Props),
-        (0, 6) => act(Act::Del),
-        (0, 8) => {
+        (0, 2) => act(Act::NewFolder),
+        (0, 4) => act(Act::Path),
+        (0, 5) => act(Act::Props),
+        (0, 7) => act(Act::Del),
+        (0, 9) => {
             PostMessageW(main, WM_CLOSE, 0, 0);
         }
         (1, 0) => act(Act::Undo),

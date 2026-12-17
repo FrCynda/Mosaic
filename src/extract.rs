@@ -84,7 +84,7 @@ pub fn office_text(path: &str, ext: &str) -> Option<String> {
         "xlsx" | "xlsm" => read(&mut z, "xl/sharedStrings.xml").unwrap_or_default(),
         "odt" | "ods" | "odp" => read(&mut z, "content.xml").unwrap_or_default(),
         "pptx" | "pptm" => {
-            let mut names: Vec<String> = z.file_names().filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml")).map(String::from).collect();
+            let mut names: Vec<String> = z.file_names().filter_map(|n| n.ok()).filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml")).map(String::from).collect(); // a name that isn't text: skipped
             names.sort_by_key(|n| n.trim_start_matches("ppt/slides/slide").trim_end_matches(".xml").parse::<u32>().unwrap_or(0));
             names.iter().filter_map(|n| read(&mut z, n)).collect::<Vec<_>>().join("\n\n")
         }

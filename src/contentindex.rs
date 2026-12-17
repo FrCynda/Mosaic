@@ -45,8 +45,139 @@ const HOT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(6 * 360
 /// those two accounts; `%ProgramData%` is one shared location both can reach (SYSTEM gets full
 /// control everywhere under it; a plain user gets create-in-root plus read/execute of what's
 /// already there, so whichever account creates this folder first, the other can still use it).
+///
+/// The service (SYSTEM) indexes every user's files, so before its first use it makes `%ProgramData%\Mosaic` its
+/// and the administrators' alone ([`lock`]); without a service the index is the user's own and stays open.
 fn dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("Mosaic").join("contentindex")
+    let root = PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("Mosaic");
+    static LOCKED: std::sync::Once = std::sync::Once::new();
+    LOCKED.call_once(|| {
+        if lock::elevated() {
+            if let Err(e) = lock::lock(&root) {
+                eprintln!("content index folder not locked: {e}");
+            }
+        }
+    });
+    root.join("contentindex")
+}
+
+/// Keeping the content index from other users: plain users may read what `%ProgramData%` holds, and make a folder
+/// there before the service does.
+mod lock {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::*;
+    use windows_sys::Win32::Security::*;
+
+    /// SYSTEM and administrators only, passed on to everything inside, nothing taken from `%ProgramData%`.
+    const ADMINS_ONLY: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+    /// This process runs as SYSTEM or an elevated administrator: the service, the only one that locks the folder.
+    pub fn elevated() -> bool {
+        let mut sid = [0u64; 9]; // SECURITY_MAX_SID_SIZE
+        let mut size = std::mem::size_of_val(&sid) as u32;
+        let mut member = 0;
+        // SAFETY: the buffer holds any SID; a null token asks about this thread's own.
+        unsafe {
+            CreateWellKnownSid(WinBuiltinAdministratorsSid, null_mut(), sid.as_mut_ptr().cast(), &mut size) != 0
+                && CheckTokenMembership(null_mut(), sid.as_mut_ptr().cast(), &mut member) != 0
+                && member != 0
+        }
+    }
+
+    /// `root` made SYSTEM's and the administrators' alone. One they own already (made by the service or the
+    /// installer) keeps what it holds; one made by anyone else may have been left readable to them, so it's
+    /// thrown away (the index is made anew); a link is removed, never followed.
+    pub fn lock(root: &Path) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(root) {
+            Ok(m) if m.file_attributes() & 0x400 != 0 => std::fs::remove_dir(root).or_else(|_| std::fs::remove_file(root))?, // FILE_ATTRIBUTE_REPARSE_POINT
+            Ok(m) if !m.is_dir() => std::fs::remove_file(root)?,
+            Ok(_) if !trusted_owner(root) => {
+                // moved aside first: whoever made it may have left it so it can't be emptied, and the name must be free
+                let mut aside = root.as_os_str().to_owned();
+                aside.push(format!(".untrusted-{}", std::process::id()));
+                std::fs::rename(root, &aside)?;
+                let _ = std::fs::remove_dir_all(&aside); // doesn't follow links inside
+            }
+            _ => {}
+        }
+        std::fs::create_dir_all(root)?;
+        let path: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+        let sddl: Vec<u16> = ADMINS_ONLY.encode_utf16().chain([0]).collect();
+        // SAFETY: both strings are null-terminated; the descriptor is freed once, after its DACL's last use.
+        unsafe {
+            let mut sd = null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, null_mut()) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let (mut present, mut dacl, mut defaulted) = (0, null_mut(), 0);
+            GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
+            // also rewrites what's inside to inherit from it (existing files lose the users' read access)
+            let e = SetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, null_mut(), null_mut(), dacl, null_mut());
+            LocalFree(sd);
+            if e != 0 {
+                return Err(std::io::Error::from_raw_os_error(e as i32));
+            }
+        }
+        Ok(())
+    }
+
+    /// Owned by SYSTEM or the administrators: no plain user made it.
+    fn trusted_owner(dir: &Path) -> bool {
+        let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `path` is null-terminated; `owner` points into `sd`, freed after its last use.
+        unsafe {
+            let (mut owner, mut sd) = (null_mut(), null_mut());
+            if GetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd) != 0 {
+                return false;
+            }
+            let ok = IsWellKnownSid(owner, WinLocalSystemSid) != 0 || IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != 0;
+            LocalFree(sd);
+            ok
+        }
+    }
+
+    /// Run elevated (`--ignored`): a folder of the admins' keeps its files and shuts users out; one owned by a
+    /// plain user is emptied; a junction is removed and its target left alone.
+    #[test]
+    #[ignore]
+    fn locks_keeps_and_throws_away() {
+        let base = std::env::temp_dir().join(format!("mosaic-lock-{}", std::process::id()));
+        let icacls = |args: &[&str]| std::process::Command::new("icacls").args(args).output().unwrap();
+        let acl = |p: &Path| String::from_utf8_lossy(&icacls(&[&p.display().to_string()]).stdout).to_string();
+        assert!(elevated(), "run elevated");
+        let _ = std::fs::create_dir_all(&base);
+        // the admins' own: kept, locked
+        let own = base.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join("a.txt"), "words").unwrap();
+        lock(&own).unwrap();
+        assert_eq!(std::fs::read_to_string(own.join("a.txt")).unwrap(), "words");
+        let a = acl(&own.join("a.txt"));
+        assert_eq!(a.matches(":(").count(), 2, "only SYSTEM and the administrators: {a}");
+        // a plain user's: emptied
+        let theirs = base.join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("planted.txt"), "x").unwrap();
+        let me = std::env::var("USERNAME").unwrap();
+        assert!(icacls(&[&theirs.display().to_string(), "/setowner", &me]).status.success());
+        assert!(!trusted_owner(&theirs));
+        lock(&theirs).unwrap();
+        assert!(theirs.is_dir() && !theirs.join("planted.txt").exists());
+        // a junction: removed, its target untouched
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), "k").unwrap();
+        let link = base.join("link");
+        let mk = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+        assert!(mk.status.success());
+        lock(&link).unwrap();
+        assert!(target.join("keep.txt").exists() && std::fs::symlink_metadata(&link).unwrap().file_attributes() & 0x400 == 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[derive(Clone, Copy)]

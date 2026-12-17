@@ -852,7 +852,7 @@ fn archive_listing(path: &str, ext: &str) -> Option<String> {
     if matches!(ext, "zip" | "jar" | "war" | "apk" | "vsix" | "nupkg" | "whl") {
         if let Ok(mut z) = std::fs::File::open(path).map_err(|_| ()).and_then(|f| zip::ZipArchive::new(f).map_err(|_| ())) {
             total = z.len();
-            names = (0..z.len().min(LIST_MAX)).filter_map(|i| Some(z.by_index_raw(i).ok()?.name().to_string())).collect();
+            names = (0..z.len().min(LIST_MAX)).filter_map(|i| Some(z.by_index_raw(i).ok()?.name().ok()?.to_string())).collect();
         }
     }
     if names.is_empty() {

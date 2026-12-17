@@ -200,14 +200,25 @@ impl Rec {
 }
 
 /// Lowercase as names are matched: a Greek final sigma as any other (lowercased alone, a query's last Σ is ς, the
-/// same letter mid-name σ; both are two bytes, so offsets hold).
+/// same letter mid-name σ), and Turkish dotless ı and dotted İ as plain i (SATIŞ is typed satış as often as satiş;
+/// lowercased alone, İ is i plus a combining dot).
 pub fn fold(s: &str) -> String {
-    s.to_lowercase().replace('ς', "σ")
+    s.to_lowercase().replace('ς', "σ").replace('ı', "i").replace("i\u{307}", "i")
 }
 
 #[test]
 fn final_sigma_matches_mid_name() {
     assert!(fold("ΟΔΟΣΑ.txt").contains(&fold("ΟΔΟΣ")));
+}
+
+#[test]
+fn turkish_i_matches_either_way() {
+    let name = fold("SATIŞ KODLARI.xls");
+    for q in ["satış", "satiş", "SATIŞ", "satı", "SATİŞ"] {
+        assert!(name.contains(&fold(q)), "{q}");
+    }
+    assert!(fold("İSTANBUL.txt").contains(&fold("istanbul")));
+    assert!(fold("istanbul.txt").contains(&fold("İSTANBUL")));
 }
 
 /// One search result row, serialized to the frontend.
