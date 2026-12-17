@@ -1883,7 +1883,7 @@ unsafe fn window(args: Vec<String>) {
         }
         crate::datestore::set_enabled(get("timestamps") == "1");
         let scale = GetDpiForWindow(main) as f64 / 96.0;
-        let pane = preview::create(main, scale);
+        let pane = preview::create(main, scale, get("preview_show").parse().unwrap_or(1), get("preview_loop") != "0", get("preview_autoplay") != "0");
         let side = side::create(main, scale, &get("sidebar"));
         // what a screen reader calls these panes (they draw everything themselves, so have no other name)
         SetWindowTextW(pane, wz(t("toolbar.preview")).as_ptr());
@@ -3422,7 +3422,12 @@ impl Ui {
         unsafe { KillTimer(self.main, T_TYPE) };
         self.typing = false;
         if self.raw.borrow().as_ref().is_some_and(|r| r.1) {
-            return; // a path being edited: gone to (or searched for) on Enter, see `cook_box`
+            let q = self.box_q();
+            let t = q.trim().trim_matches('"');
+            if t.is_empty() || t.contains(['\\', '/']) || t.as_bytes().get(1) == Some(&b':') {
+                return; // a path being edited: gone to on Enter, see `cook_box`
+            }
+            self.raw.borrow_mut().take(); // the path typed over with words: searched for everywhere (All), as typed
         }
         let q = self.box_q();
         if q != self.args.q {
@@ -6264,6 +6269,9 @@ impl Ui {
             ("windows_view", (self.windows as u8).to_string()),
             ("preview", (self.show_pv as u8).to_string()),
             ("pvw", self.pv_w.to_string()),
+            ("preview_show", preview::mode().to_string()),
+            ("preview_loop", (preview::looping() as u8).to_string()),
+            ("preview_autoplay", (preview::autoplay() as u8).to_string()),
             ("cols", format!("{:.4},{}", self.colw.0, self.colw.1.map(|w| w.to_string()).join(","))),
             ("col_off", self.col_off.to_string()),
             ("smooth", (self.smooth as u8).to_string()),
@@ -9276,7 +9284,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
                     if let Some((p, size)) = preview::show(t) {
                         let hw = h as isize;
                         shell::shell_spawn(Box::new(move |dropped| {
-                            let png = if dropped { None } else { shell::thumbnail(&p, size, false) };
+                            let png = if dropped { None } else { preview::picture(&p, size) };
                             let b: Box<(String, Option<Vec<u8>>)> = Box::new((p, png));
                             unsafe { PostMessageW(hw as HWND, WM_PREVIEW, 0, Box::into_raw(b) as isize) };
                         }));
