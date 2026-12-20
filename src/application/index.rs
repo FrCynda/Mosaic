@@ -230,9 +230,9 @@ pub struct Hit {
     pub size: i64,
     /// Last-modified Unix milliseconds; `0` when unknown.
     pub modified: i64,
-    /// Creation Unix milliseconds; always `0` (not indexed).
+    /// Creation Unix milliseconds; `0` when unknown (the index keeps it only with `datestore` on).
     pub created: i64,
-    /// Last-accessed Unix milliseconds; always `0` (not indexed).
+    /// Last-accessed Unix milliseconds; `0` when unknown (likewise).
     pub accessed: i64,
     /// Windows DOS file attributes bitmask.
     pub attributes: u32,
@@ -1082,8 +1082,8 @@ impl SearchIndex {
             path: self.build_path(i, false),
             size: size_key(r),
             modified: r.modified_ms().unwrap_or(0),
-            created: created as i64,
-            accessed: accessed as i64,
+            created: created as i64 * 1000,
+            accessed: accessed as i64 * 1000,
             attributes: r.attrs(),
             is_dir: r.is_dir(),
         }
@@ -1433,10 +1433,10 @@ mod tests {
         crate::datestore::set('C', 700001, 100, 900);
         crate::datestore::set('C', 700002, 200, 800);
 
-        assert_eq!(idx.hit(0).created, 100);
-        assert_eq!(idx.hit(0).accessed, 900);
-        assert_eq!(idx.hit(1).created, 200);
-        assert_eq!(idx.hit(1).accessed, 800);
+        assert_eq!(idx.hit(0).created, 100_000); // milliseconds, as `modified`
+        assert_eq!(idx.hit(0).accessed, 900_000);
+        assert_eq!(idx.hit(1).created, 200_000);
+        assert_eq!(idx.hit(1).accessed, 800_000);
         assert!(idx.num_key(0, SortKey::Created) < idx.num_key(1, SortKey::Created)); // 100 < 200
         assert!(idx.num_key(0, SortKey::Accessed) > idx.num_key(1, SortKey::Accessed)); // 900 > 800
 

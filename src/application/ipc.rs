@@ -32,7 +32,12 @@ pub enum Request {
     /// service owns that index (it lives under `%ProgramData%`, written as SYSTEM): an unelevated
     /// GUI can't open it itself, since tantivy takes a write lock even just to read.
     Content { query: String, limit: usize },
+    /// Forget the saved file lists and scan every drive again: the service restarts to do it (answered with a `Pong`).
+    Rebuild,
 }
+
+/// The service's answer to a [`Request::Rebuild`] sent within minutes of its start.
+pub const REBUILD_SOON: &str = "rebuilt a few minutes ago";
 
 /// A response from the service to the GUI.
 #[derive(Debug, Serialize, Deserialize)]

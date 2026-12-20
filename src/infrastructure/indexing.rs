@@ -206,6 +206,8 @@ impl Indexer {
         if let Some((done, total)) = crate::contentindex::progress() {
             (s.content_done, s.content_total) = (done, total);
         }
+        s.content_bytes = crate::contentindex::size();
+        (s.content_docs, s.content_deleted) = crate::contentindex::counts();
         s
     }
 
@@ -305,6 +307,15 @@ pub fn save_caches() {
             }
         }
     }
+}
+
+/// Scan every volume again from scratch: the content index stopped, the caches deleted (under the saver's lock, so
+/// no save lands after) and the process ended without telling the SCM, whose recovery restarts it 2 s later.
+pub fn rebuild() -> ! {
+    let _saving = SAVED_AT.lock();
+    crate::contentindex::shutdown(Duration::from_secs(3));
+    cache::forget_all();
+    std::process::exit(1)
 }
 
 fn spawn_cache_saver(catalog: Arc<RwLock<Catalog>>, indexed: Vec<IndexedVolume>) {

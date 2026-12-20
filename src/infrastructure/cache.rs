@@ -52,6 +52,16 @@ fn rec_bytes(recs: &[Rec]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(recs.as_ptr().cast(), std::mem::size_of_val(recs)) }
 }
 
+/// Every snapshot and log deleted: the next start scans each volume from scratch.
+pub fn forget_all() {
+    let Some(dir) = cache_dir() else { return };
+    for p in fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+        if matches!(p.extension().and_then(|x| x.to_str()), Some("idx" | "log" | "tmp")) {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 /// Load a volume's cached snapshot, or `None` if absent/unreadable/incompatible.
 pub fn load(drive: char) -> Option<Snapshot> {
     load_from(&cache_dir()?.join(format!("{drive}.idx")), drive)

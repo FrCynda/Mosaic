@@ -27,6 +27,10 @@ mod help;
 mod upd;
 #[path = "native_history.rs"]
 mod hist;
+#[path = "native_index.rs"]
+mod index;
+#[path = "native_bar.rs"]
+mod bar;
 use hist::{did, redo, undo, Undo};
 use tabs::*;
 
@@ -313,6 +317,196 @@ fn col_resize(mut w: [i32; NCOL], k: usize, j: usize, d: i32, min: i32) -> [i32;
     w[j] -= d;
     w
 }
+/// The status bar's icons, centred in `r`: 0 List (rows), 1 Grid (tiles), 2 Preview (a window, its right part
+/// filled), 3 Sidebar (its left part), 4 Browse (a folder), 5 Subfolders (a folder and those under it), 6 each folder
+/// keeps its own view, as in Windows (its logo's four panes), 7 / 8 ascending / descending (an arrow by bars growing
+/// the way it goes), 9 Refresh (a circling arrow).
+fn bar_icon(cv: &Canvas, r: &RECT, k: usize, c: u32, scale: f64) {
+    let s = |v: f64| (v * scale) as f32;
+    let (cx, cy) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0);
+    let at = |x: f32, y: f32, w: f32, h: f32| RECT { left: (cx + x) as i32, top: (cy + y) as i32, right: (cx + x + w) as i32, bottom: (cy + y + h) as i32 };
+    let pts = |v: &[(f64, f64)]| v.iter().map(|&(x, y)| (cx + s(x), cy + s(y))).collect::<Vec<_>>();
+    let w = s(1.4);
+    match k {
+        0 => {
+            for dy in [-4.0, 0.0, 4.0] {
+                cv.fill(&at(-s(6.0), s(dy) - s(0.75), s(2.0), s(1.5)), c, 1.0);
+                cv.fill(&at(-s(3.0), s(dy) - s(0.75), s(9.0), s(1.5)), c, 1.0);
+            }
+        }
+        1 => {
+            for i in 0..9 {
+                let (dx, dy) = (-6.5 + (i % 3) as f64 * 4.75, -6.5 + (i / 3) as f64 * 4.75);
+                cv.rrect(&at(s(dx), s(dy), s(3.5), s(3.5)), s(0.8), Some(c), None);
+            }
+        }
+        2 | 3 => {
+            cv.rrect(&at(-s(7.0), -s(5.5), s(14.0), s(11.0)), s(1.5), None, Some(c));
+            let x = if k == 2 { s(1.5) } else { -s(7.0) };
+            cv.fill(&at(x, -s(5.5), s(5.5), s(11.0)), c, 1.0);
+        }
+        4 => cv.lines(&pts(&[(-7.0, -5.0), (-2.5, -5.0), (-1.0, -3.5), (7.0, -3.5), (7.0, 5.5), (-7.0, 5.5), (-7.0, -5.0)]), c, w),
+        5 => {
+            cv.rrect(&at(-s(7.0), -s(7.0), s(6.0), s(4.0)), s(1.0), Some(c), None);
+            cv.lines(&pts(&[(-5.0, -3.0), (-5.0, 5.0), (-1.0, 5.0)]), c, w);
+            cv.lines(&pts(&[(-5.0, 0.5), (-1.0, 0.5)]), c, w);
+            cv.rrect(&at(0.0, -s(1.5), s(7.0), s(4.0)), s(1.0), Some(c), None);
+            cv.rrect(&at(0.0, s(3.0), s(7.0), s(4.0)), s(1.0), Some(c), None);
+        }
+        6 => {
+            for (dx, dy) in [(-6.5, -6.5), (0.5, -6.5), (-6.5, 0.5), (0.5, 0.5)] {
+                cv.fill(&at(s(dx), s(dy), s(6.0), s(6.0)), c, 1.0);
+            }
+        }
+        9 => {
+            // a circle, open at the top right, drawn clockwise round to the top, where its head points on: in the copy
+            // button's thin line, as it sits beside it
+            // drawn with its head at the top, then turned 60° clockwise: the head at the upper right, as Windows' is
+            let r = 5.5;
+            let (sin, cos) = 60f64.to_radians().sin_cos();
+            let turn = |v: &[(f64, f64)]| pts(&v.iter().map(|&(x, y)| (x * cos - y * sin, x * sin + y * cos)).collect::<Vec<_>>());
+            let arc: Vec<(f64, f64)> = (0..=24).map(|i| (-35.0 + 305.0 * i as f64 / 24.0_f64).to_radians()).map(|a| (r * a.cos(), r * a.sin())).collect();
+            let thin = s(1.25);
+            cv.lines(&turn(&arc), c, thin);
+            // the head: a small triangle, closed so its outline fills it
+            cv.lines(&turn(&[(-0.25, -r - 1.75), (1.75, -r), (-0.25, -r + 1.75), (-0.25, -r - 1.75)]), c, thin);
+        }
+        _ => {
+            let d = if k == 7 { 1.0 } else { -1.0 }; // the arrow's head up / down
+            cv.lines(&pts(&[(-4.0, 6.0 * d), (-4.0, -6.0 * d)]), c, w);
+            cv.lines(&pts(&[(-7.0, -3.0 * d), (-4.0, -6.0 * d), (-1.0, -3.0 * d)]), c, w);
+            for (i, y) in [-4.5, 0.0, 4.5].into_iter().enumerate() {
+                let n = if k == 7 { i } else { 2 - i }; // short at the top going up
+                cv.lines(&pts(&[(1.5, y), (1.5 + 2.0 + 2.25 * n as f64, y)]), c, w);
+            }
+        }
+    }
+}
+
+/// A status bar button: which (`bar_hit`), shown or not, right of the status text or left of it, and as its icon (0),
+/// its name (1) or both (2).
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct BarItem {
+    id: u8,
+    on: bool,
+    right: bool,
+    mode: u8,
+}
+
+/// The buttons as they come, all at the right: the active filter, sort and its direction, Refresh (hidden: the search
+/// box has it), Sidebar,
+/// Preview, [Browse|Subfolders], each folder its own view, [List|Grid].
+const BAR_DEFAULT: [(u8, bool); 11] = [(10, true), (7, true), (8, true), (9, false), (0, true), (1, true), (2, true), (3, true), (4, true), (5, true), (6, true)];
+
+/// The CSS px between the buttons and inside each, as they come.
+const BAR_SPACING: (i32, i32) = (12, 4);
+
+fn bar_default() -> Vec<BarItem> {
+    BAR_DEFAULT.iter().map(|&(id, on)| BarItem { id, on, right: true, mode: bar_modes(id)[0] }).collect()
+}
+
+/// The setting: "id.on.right.mode" each, comma separated. Ones it lacks (new since) go where they are by default.
+fn bar_parse(s: &str) -> Vec<BarItem> {
+    let mut seen = 0u32;
+    let mut v: Vec<BarItem> = s
+        .split(',')
+        .filter_map(|e| {
+            let n: Vec<u8> = e.split('.').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+            let &[id, on, right, mode] = n.as_slice() else { return None };
+            let modes = bar_modes(id);
+            (id < BAR_DEFAULT.len() as u8).then(|| BarItem { id, on: on == 1, right: right == 1, mode: if modes.contains(&mode) { mode } else { modes[0] } })
+        })
+        .filter(|b| {
+            let new = seen & 1 << b.id == 0;
+            seen |= 1 << b.id;
+            new
+        })
+        .collect();
+    for (k, d) in bar_default().into_iter().enumerate() {
+        if seen & 1 << d.id == 0 {
+            v.insert(k.min(v.len()), d);
+        }
+    }
+    v
+}
+
+fn bar_string(v: &[BarItem]) -> String {
+    v.iter().map(|b| format!("{}.{}.{}.{}", b.id, b.on as u8, b.right as u8, b.mode)).collect::<Vec<_>>().join(",")
+}
+
+/// How a button can show: the sort dropdown and the active filter as text, sort direction as its icon, the rest any way.
+fn bar_modes(id: u8) -> &'static [u8] {
+    match id {
+        7 | 10 => &[1],
+        8 => &[0],
+        _ => &[0, 1, 2],
+    }
+}
+
+/// A status bar button's hit: 0 Sidebar, 1 Preview, 2 Browse, 3 Subfolders, 4 each folder its own view, 5 List, 6 Grid,
+/// 7 sort (grid only), 8 its direction (grid only), 9 Refresh, 10 the active filter (if any).
+fn bar_hit(id: u8) -> Hit {
+    match id {
+        0 => Hit::Side,
+        1 => Hit::Preview,
+        2 => Hit::Browse(1),
+        3 => Hit::Browse(2),
+        4 => Hit::View(2),
+        5 => Hit::View(0),
+        6 => Hit::View(1),
+        7 => Hit::Sort,
+        8 => Hit::Dir,
+        9 => Hit::Reload,
+        _ => Hit::Tag,
+    }
+}
+
+fn bar_id(h: Hit) -> Option<u8> {
+    (0..BAR_DEFAULT.len() as u8).find(|&i| bar_hit(i) == h)
+}
+
+/// Its `bar_icon` (none: the sort dropdown, the active filter).
+fn bar_icon_of(id: u8) -> Option<usize> {
+    [Some(3), Some(2), Some(4), Some(5), Some(6), Some(0), Some(1), None, Some(7), Some(9), None][id as usize]
+}
+
+/// Its name in the customize window.
+fn bar_name(id: u8) -> &'static str {
+    match id {
+        7 => t("bar.sort"),
+        8 => t("bar.dir"),
+        10 => t("bar.filter"),
+        _ => bar_label(bar_hit(id)),
+    }
+}
+
+/// A status bar button's name, as its text.
+fn bar_label(h: Hit) -> &'static str {
+    match h {
+        Hit::Side => t("toolbar.sidebar"),
+        Hit::Preview => t("toolbar.preview"),
+        Hit::Browse(1) => t("bar.browse"),
+        Hit::Browse(_) => t("bar.subfolders"),
+        Hit::View(2) => t("bar.own_view"),
+        Hit::View(1) => t("menu.view_grid"),
+        Hit::Reload => t("menu.refresh"),
+        _ => t("menu.view_list"),
+    }
+}
+
+/// A status bar button's face in `r`: its icon `k`, its name, or both (`mode` 0, 1, 2), the icon `pad` in.
+fn bar_face(g: &Gfx, cv: &Canvas, r: &RECT, h: Hit, k: usize, c: u32, mode: u8, scale: f64, ty: i32, pad: i32) {
+    let p = |v: f64| (v * scale) as i32;
+    match mode {
+        0 => bar_icon(cv, r, k, c, scale),
+        1 => put_mid(g, cv, bar_label(h), &g.f.reg, r, ty, c),
+        _ => {
+            bar_icon(cv, &RECT { left: r.left + pad, right: r.left + pad + p(22.0), ..*r }, k, c, scale);
+            put(g, cv, bar_label(h), &g.f.reg, r.left + pad + p(22.0), ty, c);
+        }
+    }
+}
+
 /// The classic File/Edit/View/Search/Tools/Help strip above the tab row, like a conventional desktop app's.
 fn menu_bar_labels() -> [&'static str; 7] {
     [t("menubar.file"), t("menubar.edit"), t("menubar.view"), t("menubar.tabs"), t("menubar.search"), t("menubar.tools"), t("menubar.help")]
@@ -820,12 +1014,11 @@ enum Hit {
     Tag,    // status bar: the active filter's name; double-click turns it off
     Sort,   // grid: sort dropdown
     Dir,    // grid: reverse order
-    View(usize), // List | Grid
+    View(usize), // status bar, icons at its right end: List (0) | Grid (1); left of them (2) each folder keeps its own view
     Preview,     // status bar: the preview pane on / off (Alt+P)
-    Smooth,      // status bar: smooth scrolling on / off (off: the wheel moves in steps)
-    Browse(u8),  // status bar [Browse|Subfolders]: 1 / 2 lists a folder's contents / everything below it here; neither opens folders in Explorer (Alt+Up goes up)
     Side,        // status bar: the places panel at the left on / off (Alt+B)
-    Fold,        // status bar, at its right end: › folds all its buttons away, ‹ brings them back
+    Reload,      // status bar: Refresh (F5), if put there
+    Browse(u8),  // status bar [Browse|Subfolders]: 1 / 2 lists a folder's contents / everything below it here; neither opens folders in Explorer (Alt+Up goes up)
     MatchCase,   // toolbar: case-sensitive search (Alt+M)
     WholeWord,   // toolbar: whole-word search (Alt+W)
     Regex,       // toolbar: regex search (Alt+E)
@@ -1272,7 +1465,6 @@ struct Ui {
     thousands: Vec<u16>,
     wheel_lines: f64,
     smooth: bool, // glide on wheel / scrollbar paging, else jump
-    folded: bool, // the status bar's buttons folded away behind its ‹
     folder_color: bool, // folder names in the accent colour (off: plain text, like files)
     pills: bool,        // Ctrl+Z / Ctrl+Y say what they did in a pill over the list (off: in the status bar)
     checks: bool,       // item check boxes: on the items pointed at or selected, clicked to add or take out one
@@ -1320,6 +1512,10 @@ struct Ui {
     grid: bool,
     size: i32,  // grid: tile size (CSS px), the zoom level
     def_view: (bool, i32), // (grid, size) of a folder with none of its own, and of a search
+    bar: Vec<BarItem>,    // the status bar's buttons: the left side's, then the right side's, each left to right
+    bar_gap: i32,         // CSS px between them
+    bar_pad: i32,         // CSS px inside each, at either end
+    status_x: (i32, i32), // where the status text goes: between the two sides' buttons
     windows: bool, // [Windows|List|Grid]: each folder its own view and sort, as Explorer's; else List or Grid everywhere
     per: usize, // grid: tiles per row, as many as fit
     zoom_acc: i32, // Ctrl+wheel delta not yet a whole notch (precision touchpads)
@@ -1331,6 +1527,10 @@ struct Ui {
     was_building: bool, // last poll()'s content/metadata-progress state, so poll() can repaint once more right as it finishes
     content_done: usize, // last poll()'s IndexStatus.content_done/content_total — see poll()'s comment
     content_total: usize,
+    content_bytes: u64,
+    content_docs: u64,
+    content_deleted: u64,
+    files: usize, // last poll()'s IndexStatus.count: what the index window's Rebuild question bases its time on
     tip: HWND,
     tip_item: Option<usize>,
     tip_hit: Option<Hit>, // last hit shown by tool 2, the toolbar/status-bar tooltip (see `set_toolbar_tip`)
@@ -2003,7 +2203,6 @@ unsafe fn window(args: Vec<String>) {
             thousands: thousands(),
             wheel_lines: lines.max(1) as f64,
             smooth: get("smooth") == "1",
-            folded: get("folded") != "0",
             folder_color: get("folder_color") == "1",
             show_ext: get("show_ext") != "0",
             checks: get("checks") == "1",
@@ -2055,6 +2254,10 @@ unsafe fn window(args: Vec<String>) {
             size: get("size").parse().unwrap_or(70).clamp(MIN_SIZE, MAX_SIZE),
             def_view: (get("view") != "list", get("size").parse().unwrap_or(70).clamp(MIN_SIZE, MAX_SIZE)),
             windows: get("windows_view") == "1",
+            bar: bar_parse(&get("bar_items")),
+            bar_gap: get("bar_gap").parse().unwrap_or(BAR_SPACING.0).clamp(0, 24),
+            bar_pad: get("bar_pad").parse().unwrap_or(BAR_SPACING.1).clamp(0, 16),
+            status_x: (0, 0),
             per: 1, // set by layout
             zoom_acc: 0,
             step_acc: 0,
@@ -2062,6 +2265,10 @@ unsafe fn window(args: Vec<String>) {
             was_building: false,
             content_done: 0,
             content_total: 0,
+            content_bytes: 0,
+            content_docs: 0,
+            content_deleted: 0,
+            files: 0,
             tip,
             tip_item: None,
             tip_hit: None,
@@ -2229,7 +2436,7 @@ fn open_item(p: &str) {
 }
 
 unsafe fn dispatch(msg: &MSG) {
-    if themes::hwnd().or(apps::hwnd()).or(icons::hwnd()).or(help::hwnd()).or(upd::hwnd()).or(hist::hwnd()).is_some_and(|h| h == msg.hwnd || IsChild(h, msg.hwnd) != 0) {
+    if themes::hwnd().or(apps::hwnd()).or(icons::hwnd()).or(help::hwnd()).or(upd::hwnd()).or(hist::hwnd()).or(index::hwnd()).or(bar::hwnd()).is_some_and(|h| h == msg.hwnd || IsChild(h, msg.hwnd) != 0) {
         // the theme or file windows dialog: the window behind waits, its shortcuts with it
         TranslateMessage(msg);
         DispatchMessageW(msg);
@@ -3052,8 +3259,11 @@ fn runs(s: &[u16], terms: &[Vec<u16>]) -> Vec<(usize, usize, bool)> {
 /// Draw `s` with its top-left at (x, y); returns its width.
 fn put(g: &Gfx, cv: &Canvas, s: &str, f: &Format, x: i32, y: i32, c: u32) -> i32 {
     let Some(t) = g.layout(&w(s), f, 1e4, 1e4) else { return 0 };
+    let width = gfx::metrics(&t).widthIncludingTrailingWhitespace.ceil();
+    // right-to-left text sits at its box's right end: a box its own width starts it at x
+    let _ = unsafe { t.SetMaxWidth(width) };
     cv.text(&t, x, y, c);
-    gfx::metrics(&t).widthIncludingTrailingWhitespace.ceil() as i32
+    width as i32
 }
 /// Draw `s` centered in `r` horizontally, at `y`.
 fn put_mid(g: &Gfx, cv: &Canvas, s: &str, f: &Format, r: &RECT, y: i32, c: u32) {
@@ -4364,7 +4574,7 @@ impl Ui {
         let width = |s: &str| self.gfx.width(s, &self.gfx.f.reg) + self.px(10);
         let ws: Vec<i32> = dirs.iter().map(|d| width(&crumb_label(d))).collect();
         let (chev, ell) = (self.px(16), width("…"));
-        let room = sb.right - sb.left - (sb.bottom - sb.top) - self.px(160); // the copy button, and the words
+        let room = sb.right - sb.left - 2 * (sb.bottom - sb.top) - self.px(160); // the copy and Refresh buttons, and the words
         let fits = |k: usize| (k > 0) as i32 * ell + ws[k..].iter().map(|w| w + chev).sum::<i32>() <= room;
         let first = (0..dirs.len()).find(|&k| fits(k)).unwrap_or(dirs.len().saturating_sub(1));
         let mut x = sb.left + self.px(3);
@@ -4457,12 +4667,13 @@ impl Ui {
         let sb = self.search_box;
         let cs = sb.bottom - sb.top - self.px(6);
         let w = if self.copied { (self.gfx.width(t("history.copied"), &self.gfx.f.reg) + self.px(14)).max(cs) } else { cs };
-        RECT { left: sb.right - self.px(3) - w, top: sb.top + self.px(3), right: sb.right - self.px(3), bottom: sb.top + self.px(3) + cs }
+        let right = sb.right - self.px(3) - cs; // Refresh's left
+        RECT { left: right - w, top: sb.top + self.px(3), right, bottom: sb.top + self.px(3) + cs }
     }
     /// The search box's edit: right of the path's parts, up to the copy button. Its line's height.
     fn place_edit(&self) -> i32 {
         let sb = self.search_box;
-        let (box_h, cs) = (sb.bottom - sb.top, self.copy_box().right - self.copy_box().left);
+        let box_h = sb.bottom - sb.top;
         let left = self.crumbs().last().map_or(sb.left + self.px(8), |c| c.1.right + self.px(4));
         unsafe {
             let mut tm: TEXTMETRICW = zeroed();
@@ -4471,7 +4682,7 @@ impl Ui {
             GetTextMetricsW(dc, &mut tm);
             SelectObject(dc, old);
             ReleaseDC(self.edit, dc);
-            MoveWindow(self.edit, left, sb.top + (box_h - tm.tmHeight) / 2, (sb.right - self.px(6) - cs - left).max(1), tm.tmHeight, 1);
+            MoveWindow(self.edit, left, sb.top + (box_h - tm.tmHeight) / 2, (self.copy_box().left - self.px(3) - left).max(1), tm.tmHeight, 1);
             tm.tmHeight
         }
     }
@@ -4836,9 +5047,10 @@ impl Ui {
         }
         let st = self.backend.status();
         // a busy service refuses a connection now and then (every pipe instance taken while it scans); only an
-        // unreachable one for ten polls in a row (5 s) is worth offering to install
+        // unreachable one for ten polls in a row (5 s) is worth offering to install, unless it is there (restarting
+        // after a rebuild, an update or a crash)
         self.err_polls = if st.state == "error" { self.err_polls + 1 } else { 0 };
-        if self.err_polls >= 10 && !self.offered {
+        if self.err_polls >= 10 && !self.offered && !crate::infrastructure::service::scm::installed() {
             self.offered = true;
             return true;
         }
@@ -4855,7 +5067,9 @@ impl Ui {
         // service does the actual indexing, this is the only way that progress reaches the GUI at
         // all, over the IPC status response — re-querying it per paint would mean a pipe round trip
         // on every repaint instead of once per poll tick.
-        (self.content_done, self.content_total) = (st.content_done, st.content_total);
+        (self.content_done, self.content_total, self.content_bytes) = (st.content_done, st.content_total, st.content_bytes);
+        (self.content_docs, self.content_deleted, self.files) = (st.content_docs, st.content_deleted, st.count);
+        index::refresh();
         // Neither bulk content-indexing nor the metadata reader bumps `st.count`/`st.changes`, so the
         // status bar's "building index" / ETA text above never gets a repaint to show it without this —
         // one extra, cheap `invalidate()` while either is running, and once more right after it finishes.
@@ -4883,7 +5097,10 @@ impl Ui {
         }
     }
 
-    fn row(&mut self, h: crate::application::index::Hit) -> Row {
+    fn row(&mut self, mut h: crate::application::index::Hit) -> Row {
+        if self.col_off & 0b0110_0000 != 0b0110_0000 {
+            crate::direct::disk_dates(&mut h); // Created or Accessed shown: the index rarely has them
+        }
         let ext = if h.is_dir { None } else { ext_of(&h.name) };
         // Home lists Quick access folders: each gets its own shell icon (Desktop, Downloads... as in Explorer)
         let own = matches!(ext.as_deref(), Some("exe" | "lnk" | "ico" | "msi" | "scr")) || (h.is_dir && (list_of(&self.args.q).is_some() || self.special.contains(&h.path.to_lowercase())));
@@ -5348,13 +5565,14 @@ impl Ui {
             Hit::Filter => t("tip.filter").into(),
             Hit::Sort => t("tip.sort").into(),
             Hit::Preview => t("tip.preview").into(),
-            Hit::Smooth => t("tip.smooth").into(),
-            Hit::Fold => t(if self.folded { "tip.unfold_bar" } else { "tip.fold_bar" }).into(),
-            Hit::Browse(_) => t("tip.browse").into(),
+            Hit::Side => t("tip.sidebar").into(),
+            Hit::Reload => t("menu.refresh").into(),
+            Hit::Browse(1) => t("tip.browse").into(),
+            Hit::Browse(_) => t("tip.subfolders").into(),
+            Hit::View(2) => t("tip.windows_view").into(),
             Hit::Back => t("tip.back").into(),
             Hit::Fwd => t("tip.forward").into(),
             Hit::Up => t("tip.up").into(),
-            Hit::Side => t("tip.sidebar").into(),
             Hit::Tags => t("tip.tags").into(),
             Hit::Content => t("tip.content").into(),
             Hit::MatchCase => t("tip.match_case").into(),
@@ -5363,7 +5581,6 @@ impl Ui {
             Hit::Diacritics => t("tip.diacritics").into(),
             Hit::Timestamps => t("tip.timestamps").into(),
             Hit::View(1) => t("tip.grid_view").into(),
-            Hit::View(2) => t("tip.windows_view").into(),
             Hit::View(_) => t("tip.list_view").into(),
             Hit::Dir => t("tip.dir").into(),
             Hit::Tag => t("tip.tag").into(),
@@ -6095,14 +6312,16 @@ impl Ui {
                 right_edge = r.left - px(6);
             }
             self.search_box = RECT { left: search_left, top, right: right_edge.max(search_left + min_search), bottom: top + box_h };
-            // its right end always kept for the copy button, shown while a folder is listed: no relayout when that changes
-            let cs = box_h - px(6);
-            hits.push((RECT { left: self.search_box.right - px(3) - cs, top: top + px(3), right: self.search_box.right - px(3), bottom: top + px(3) + cs }, Hit::CopyPath));
+            // at its right end Refresh, and left of it a place always kept for the copy button, shown while a folder is
+            // listed: no relayout when that changes
+            let (cs, end) = (box_h - px(6), self.search_box.right - px(3));
+            hits.push((RECT { left: end - cs, top: top + px(3), right: end, bottom: top + px(3) + cs }, Hit::Reload));
+            hits.push((RECT { left: end - 2 * cs, top: top + px(3), right: end - cs, bottom: top + px(3) + cs }, Hit::CopyPath));
             hits.push((self.search_box, Hit::Search));
             hits.push((filter, Hit::Filter));
             let text_h = self.place_edit();
-            // status bar along the bottom (text on the left). At its right, like Explorer's and Everything's:
-            // the active filter, then the view controls. Right to left: [List|Grid], 10, (grid: ▲, sort), names, 10, filter
+            // status bar along the bottom: its buttons either side of the status text, as `self.bar` has them (right-click >
+            // Customize: which, where, as icons or text, how far apart)
             let bar_h = lh + px(12);
             self.save_top = ht - self.save_height(box_h);
             if self.save_top < ht {
@@ -6115,31 +6334,35 @@ impl Ui {
             self.status_bot = self.status_top + bar_h;
             let ctl_h = lh + px(4);
             let y = self.status_top + 1 + (bar_h - 1 - ctl_h) / 2;
-            let mut x = wd - px(10);
-            let mut push = |width: i32, h: Hit, gap: i32| {
-                let r = RECT { left: x - width, top: y, right: x, bottom: y + ctl_h };
-                hits.push((r, h));
-                x = r.left - gap;
+            let (gap, pad) = (px(self.bar_gap), px(self.bar_pad));
+            let filter = filters().iter().find(|f| !f.1.is_empty() && f.1 == self.args.cat).map(|f| f.0);
+            let shown: Vec<BarItem> = self.bar.iter().copied().filter(|b| b.on && match b.id { 7 | 8 => self.grid, 10 => filter.is_some(), _ => true }).collect();
+            let wid = |b: &BarItem| match (b.id, b.mode) {
+                (7, _) => select(&col_defs()) + 2 * pad - px(8),
+                (10, _) => g.width(filter.unwrap_or(""), &g.f.reg) + 2 * pad + px(8),
+                (_, 0) => ctl_h + 2 * pad,
+                (id, m) => g.width(bar_label(bar_hit(id)), &g.f.reg) + 2 * pad + px(if m == 1 { 10 } else { 26 }),
             };
-            let seg = |s: &str| g.width(s, &g.f.reg) + px(20);
-            push(ctl_h, Hit::Fold, px(6));
-            if !self.folded {
-                push(seg(t("toolbar.grid")), Hit::View(1), -1); // the segments share their borders
-                push(seg(t("toolbar.list")), Hit::View(0), -1);
-                push(seg("Windows"), Hit::View(2), px(10));
-                push(seg(t("toolbar.preview")), Hit::Preview, px(6));
-                push(seg(t("toolbar.smooth")), Hit::Smooth, px(6));
-                push(seg(t("toolbar.subfolders")), Hit::Browse(2), -1); // like List | Grid, but either can be switched off again
-                push(seg(t("toolbar.browse")), Hit::Browse(1), px(6));
-                push(seg(t("toolbar.sidebar")), Hit::Side, px(10));
-                if self.grid {
-                    push(g.width("▲", &g.f.reg) + px(20), Hit::Dir, px(6));
-                    push(select(&col_defs()), Hit::Sort, px(6));
+            // a pair side by side ([Browse|Subfolders], [List|Grid], [sort|direction]) shares its border
+            let gap_to = |a: u8, b: u8| if matches!((a.min(b), a.max(b)), (2, 3) | (5, 6) | (7, 8)) { -1 } else { gap };
+            let (left, right): (Vec<BarItem>, Vec<BarItem>) = shown.iter().partition(|b| !b.right);
+            let mut lx = px(10);
+            for (k, b) in left.iter().enumerate() {
+                if k > 0 {
+                    lx += gap_to(left[k - 1].id, b.id);
                 }
-                if let Some(f) = filters().iter().find(|f| !f.1.is_empty() && f.1 == self.args.cat) {
-                    push(g.width(f.0, &g.f.reg) + px(16), Hit::Tag, 0);
-                }
+                hits.push((RECT { left: lx, top: y, right: lx + wid(b), bottom: y + ctl_h }, bar_hit(b.id)));
+                lx += wid(b);
             }
+            let mut rx = wd - px(10);
+            for (k, b) in right.iter().enumerate().rev() {
+                if k + 1 < right.len() {
+                    rx -= gap_to(b.id, right[k + 1].id);
+                }
+                hits.push((RECT { left: rx - wid(b), top: y, right: rx, bottom: y + ctl_h }, bar_hit(b.id)));
+                rx -= wid(b);
+            }
+            self.status_x = (if left.is_empty() { px(10) } else { lx + px(10) }, rx - px(10));
             // column header (8px below the header; list view only), list, status bar; the preview pane at the right
             let lh_y = self.head_h + px(8);
             // the pane: as dragged (the list keeps 300 px), else 40% of the window. The list never gives up its
@@ -6274,6 +6497,9 @@ impl Ui {
             ("view", (if self.def_view.0 { "grid" } else { "list" }).to_string()),
             ("size", self.def_view.1.to_string()),
             ("windows_view", (self.windows as u8).to_string()),
+            ("bar_items", bar_string(&self.bar)),
+            ("bar_gap", self.bar_gap.to_string()),
+            ("bar_pad", self.bar_pad.to_string()),
             ("preview", (self.show_pv as u8).to_string()),
             ("pvw", self.pv_w.to_string()),
             ("preview_show", preview::mode().to_string()),
@@ -6282,7 +6508,6 @@ impl Ui {
             ("cols", format!("{:.4},{}", self.colw.0, self.colw.1.map(|w| w.to_string()).join(","))),
             ("col_off", self.col_off.to_string()),
             ("smooth", (self.smooth as u8).to_string()),
-            ("folded", (self.folded as u8).to_string()),
             ("folder_color", (self.folder_color as u8).to_string()),
             ("show_ext", (self.show_ext as u8).to_string()),
             ("checks", (self.checks as u8).to_string()),
@@ -6347,6 +6572,8 @@ impl Ui {
         preview::invalidate();
         side::invalidate();
         themes::invalidate();
+        index::refresh();
+        bar::refresh();
         self.invalidate_all();
     }
 
@@ -6545,32 +6772,17 @@ impl Ui {
                 preview::resizing(true);
                 return None;
             }
+            Hit::Reload => self.run(true),
             Hit::Dir => {
                 self.args.dir = if self.args.dir == "desc" { "asc" } else { "desc" }.into();
                 self.resort();
             }
-            Hit::Smooth => {
-                self.smooth = !self.smooth;
-                self.save_settings();
-            }
-            Hit::Fold => {
-                self.folded = !self.folded;
-                self.save_settings();
-                self.layout();
-            }
             Hit::View(2) => {
-                if !self.windows {
-                    self.windows = true;
-                    self.save_settings();
-                    self.run(false); // this folder's own view and sort
-                }
-            }
-            Hit::View(k) => {
-                self.windows = false;
-                self.shape(k == 1, self.size);
-                self.def_view = (self.grid, self.size);
+                self.windows = !self.windows;
                 self.save_settings();
+                self.run(false); // on: this folder's own view and sort
             }
+            Hit::View(k) => self.reshape(k == 1, self.size), // as the View menu's: this folder's own, with Windows' views on
             Hit::Browse(k) => self.set_browse(if self.browse == k { 0 } else { k }),
             Hit::Col(id, k) => {
                 self.activate(id);
@@ -6652,9 +6864,9 @@ impl Ui {
             }
         }
         if let (Some(_), true, true) = (self.hits.iter().find(|x| x.1 == Hit::CopyPath), self.here().is_some(), self.copied) {
+            // in the search hint's grey, on the box's own background
             let r = self.copy_box();
-            cv.rrect(&r, rad(4.0), Some(theme().hl), None);
-            put_mid(g, cv, t("history.copied"), &g.f.reg, &r, r.top + (r.bottom - r.top - lh) / 2, theme().text);
+            put_mid(g, cv, t("history.copied"), &g.f.reg, &r, r.top + (r.bottom - r.top - lh) / 2, theme().muted);
         } else if let (Some(&(r, h)), true) = (self.hits.iter().find(|x| x.1 == Hit::CopyPath), self.here().is_some()) {
             if hot(h) {
                 cv.rrect(&r, rad(4.0), Some(theme().hl), None);
@@ -6665,6 +6877,22 @@ impl Ui {
             cv.rrect(&RECT { left: x, top: y, right: x + s, bottom: y + s }, rad(1.5), None, Some(c));
             cv.rrect(&RECT { left: x + o, top: y + o, right: x + o + s, bottom: y + o + s }, rad(1.5), Some(if hot(h) { theme().hl } else { theme().bg }), Some(c));
         }
+        // Refresh, at the search box's right end
+        if let Some(&(r, h)) = self.hits.iter().find(|x| x.1 == Hit::Reload && x.0.top < self.search_box.bottom && x.0.bottom > self.search_box.top) {
+            if hot(h) {
+                cv.rrect(&r, rad(4.0), Some(theme().hl), None);
+            }
+            bar_icon(cv, &r, 9, if hot(h) { theme().text } else { theme().muted }, self.scale);
+        }
+        // a status bar button joined to the one beside it (a pair: `layout`) has square corners there
+        let radii = |r: &RECT| {
+            let side = |left: bool| match self.hits.iter().any(|(o, _)| o.top == r.top && if left { o.right == r.left + 1 } else { o.left == r.right - 1 }) {
+                true => 0.0,
+                false => rad(4.0),
+            };
+            let (a, b) = (side(true), side(false));
+            [a, b, b, a]
+        };
         // filter dropdown, status bar filter and view controls
         for &(r, h) in &self.hits {
             if !cv.shows(&r) {
@@ -6673,11 +6901,14 @@ impl Ui {
             let ty = r.top + (r.bottom - r.top - lh) / 2;
             let tc = if hot(h) { theme().text } else { theme().muted };
             match h {
-                Hit::Filter | Hit::Sort => {
-                    let label = match h {
-                        Hit::Filter => filters().iter().find(|m| m.1 == self.args.cat).map_or(t("filter.everything"), |m| m.0),
-                        _ => col_defs().iter().find(|m| m.1 == self.args.sort).map_or(t("col.name"), |m| m.0),
-                    };
+                Hit::Sort => {
+                    let label = col_defs().iter().find(|m| m.1 == self.args.sort).map_or(t("col.name"), |m| m.0);
+                    cv.corners(&r, radii(&r), if hot(h) { theme().hl } else { theme().card }, theme().line);
+                    put(g, cv, label, &g.f.reg, r.left + px(self.bar_pad + 6), ty, theme().text);
+                    cv.chevron((r.right - px(13)) as f32, (r.top + r.bottom) as f32 / 2.0, rad(3.0), true, tc, rad(1.25));
+                }
+                Hit::Filter => {
+                    let label = filters().iter().find(|m| m.1 == self.args.cat).map_or(t("filter.everything"), |m| m.0);
                     cv.rrect(&r, rad(4.0), Some(theme().bg), Some(if hot(h) { theme().muted } else { theme().line }));
                     put(g, cv, label, &g.f.reg, r.left + px(9), ty, theme().text);
                     cv.chevron((r.right - px(13)) as f32, (r.top + r.bottom) as f32 / 2.0, rad(3.5), true, theme().text, rad(1.25));
@@ -6705,24 +6936,12 @@ impl Ui {
                         cv.arrow(cx, cy, half, h == Hit::Fwd, c, rad(2.0));
                     }
                 }
-                Hit::Fold => {
-                    // › folds the buttons away to the right, ‹ brings them back
-                    if hot(h) {
-                        cv.rrect(&r, rad(4.0), Some(theme().hl), None);
-                    }
-                    let (cx, cy, d) = ((r.left + r.right) as f32 / 2.0, (r.top + r.bottom) as f32 / 2.0, rad(3.5));
-                    let s = if self.folded { -1.0 } else { 1.0 };
-                    cv.lines(&[(cx - s * d / 2.0, cy - d), (cx + s * d / 2.0, cy), (cx - s * d / 2.0, cy + d)], tc, rad(1.4));
-                }
                 Hit::Dir => {
-                    cv.rrect(&r, rad(4.0), Some(theme().card), Some(theme().line));
-                    put_mid(g, cv, if self.args.dir == "desc" { "▼" } else { "▲" }, &g.f.reg, &r, ty, tc);
+                    cv.corners(&r, radii(&r), if hot(h) { theme().hl } else { theme().card }, theme().line);
+                    bar_icon(cv, &r, if self.args.dir == "desc" { 8 } else { 7 }, tc, self.scale);
                 }
-                Hit::Preview | Hit::Smooth | Hit::Side | Hit::Tags | Hit::Content | Hit::MatchCase | Hit::WholeWord | Hit::Regex | Hit::Diacritics | Hit::Timestamps => {
+                Hit::Tags | Hit::Content | Hit::MatchCase | Hit::WholeWord | Hit::Regex | Hit::Diacritics | Hit::Timestamps => {
                     let (on, label) = match h {
-                        Hit::Preview => (self.show_pv, t("toolbar.preview")),
-                        Hit::Smooth => (self.smooth, t("toolbar.smooth")),
-                        Hit::Side => (self.show_side, t("toolbar.sidebar")),
                         Hit::Tags => (self.args.tags, t("toolbar.metadata")),
                         Hit::MatchCase => (self.args.match_case, t("toolbar.match_case")),
                         Hit::WholeWord => (self.args.whole_word, t("toolbar.whole_word")),
@@ -6742,54 +6961,37 @@ impl Ui {
             cv.fill(&RECT { top: y, bottom: y + 1, ..c }, theme().line, 1.0);
         }
         self.paint_strip();
-        // Browse | Subfolders: neither, one, never both
+        // the status bar's switches: the ones off first, so where two share an edge the accent border of the one on wins
+        let toggles: Vec<(RECT, Hit, BarItem)> = self
+            .hits
+            .iter()
+            .filter(|(r, h)| r.top >= self.status_top && r.top < self.status_bot && matches!(h, Hit::Side | Hit::Preview | Hit::Browse(_) | Hit::View(_) | Hit::Reload))
+            .filter_map(|&(r, h)| Some((r, h, *self.bar.iter().find(|b| Some(b.id) == bar_id(h))?)))
+            .collect();
         for pass in [false, true] {
-            for &(r, h) in &self.hits {
-                if !cv.shows(&r) {
-                    continue;
-                }
-                let Hit::Browse(k) = h else { continue };
-                let on = self.browse == k;
-                if on != pass {
-                    continue;
-                }
-                let radii = if k == 1 { [rad(4.0), 0.0, 0.0, rad(4.0)] } else { [0.0, rad(4.0), rad(4.0), 0.0] };
-                cv.corners(&r, radii, if on { theme().hl } else { theme().card }, if on { theme().accent } else { theme().line });
-                let ty = r.top + (r.bottom - r.top - lh) / 2;
-                put_mid(g, cv, if k == 1 { t("toolbar.browse") } else { t("toolbar.subfolders") }, &g.f.reg, &r, ty, if on { theme().accent } else if hot(h) { theme().text } else { theme().muted });
-            }
-        }
-        // Windows | List | Grid: the "off" segments first, so the accent border of the "on" one wins the shared edge
-        let segs: Vec<(RECT, usize)> = self.hits.iter().filter_map(|&(r, h)| if let Hit::View(k) = h { Some((r, k)) } else { None }).collect();
-        for pass in [false, true] {
-            for &(r, k) in &segs {
-                if !cv.shows(&r) {
-                    continue;
-                }
-                let on = if k == 2 { self.windows } else { !self.windows && self.grid == (k == 1) };
-                if on != pass {
-                    continue;
-                }
-                let radii = match k {
-                    2 => [rad(4.0), 0.0, 0.0, rad(4.0)],
-                    1 => [0.0, rad(4.0), rad(4.0), 0.0],
-                    _ => [0.0; 4],
+            for &(r, h, b) in &toggles {
+                let on = match h {
+                    Hit::Side => self.show_side,
+                    Hit::Preview => self.show_pv,
+                    Hit::Browse(k) => self.browse == k,
+                    Hit::View(2) => self.windows,
+                    Hit::View(k) => self.grid == (k == 1),
+                    _ => false,
                 };
-                cv.corners(&r, radii, if on { theme().hl } else { theme().card }, if on { theme().accent } else { theme().line });
+                if on != pass || !cv.shows(&r) {
+                    continue;
+                }
+                cv.corners(&r, radii(&r), if on || hot(h) { theme().hl } else { theme().card }, if on { theme().accent } else { theme().line });
                 let ty = r.top + (r.bottom - r.top - lh) / 2;
-                let label = match k {
-                    2 => "Windows",
-                    1 => t("toolbar.grid"),
-                    _ => t("toolbar.list"),
-                };
-                put_mid(g, cv, label, &g.f.reg, &r, ty, if on { theme().accent } else if hot(Hit::View(k)) { theme().text } else { theme().muted });
+                let c = if on { theme().accent } else if hot(h) { theme().text } else { theme().muted };
+                bar_face(g, cv, &r, h, bar_icon_of(b.id).unwrap_or(0), c, b.mode, self.scale, ty, px(self.bar_pad));
             }
         }
         // status text: left of the status bar's controls, cut with "…" where they begin
-        let stop = self.hits.iter().filter(|x| x.0.top >= self.status_top && x.0.top < self.status_bot).map(|x| x.0.left).min().unwrap_or(c.right);
-        let shown = cv.shows(&RECT { top: self.status_top, bottom: self.status_bot, ..c });
-        if let Some(t) = shown.then(|| g.layout(&w(&self.status()), &g.f.reg, (stop - px(20)) as f32, lh as f32)).flatten() {
-            cv.text(&t, px(10), self.status_top + 1 + (self.status_bot - self.status_top - 1 - lh) / 2, theme().muted);
+        let (sx, stop) = self.status_x;
+        let shown = cv.shows(&RECT { top: self.status_top, bottom: self.status_bot, ..c }) && stop > sx;
+        if let Some(t) = shown.then(|| g.layout(&w(&self.status()), &g.f.reg, (stop - sx) as f32, lh as f32)).flatten() {
+            cv.text(&t, sx, self.status_top + 1 + (self.status_bot - self.status_top - 1 - lh) / 2, theme().muted);
         }
         // each pane's caption and column header
         for (id, _) in self.areas.clone() {
@@ -8924,13 +9126,17 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
             vec![
                 (t("menu.view_list").into(), String::new(), !u.grid),
                 (t("menu.view_grid").into(), String::new(), u.grid),
+                (t("menu.view_windows").into(), String::new(), u.windows),
                 sep(),
                 (t("toolbar.preview").into(), "Alt+P".into(), u.show_pv),
-                (t("toolbar.smooth").into(), String::new(), u.smooth),
                 (t("toolbar.sidebar").into(), "Alt+B".into(), u.show_side),
+                sep(),
+                (t("menu.browse").into(), String::new(), u.browse == 1),
+                (t("menu.subfolders").into(), String::new(), u.browse == 2),
                 sep(),
                 (t("menu.zoom_in").into(), "Ctrl++".into(), false),
                 (t("menu.zoom_out").into(), "Ctrl+-".into(), false),
+                (t("menu.smooth").into(), String::new(), u.smooth),
                 sep(),
                 (format!("{}…", t("menu.theme")), String::new(), false),
                 (format!("{}…", t("icons.title")), String::new(), false),
@@ -8966,6 +9172,7 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
             (t("menu.explorer").into(), String::new(), save::explorer_on()),
             (t("menu.file_windows").into(), String::new(), save::on()),
             (format!("{}…", t("apps.title")), String::new(), false),
+            (format!("{}…", t("menu.index")), String::new(), false),
         ],
         _ => vec![(t("menu.about").into(), String::new(), false), (format!("{}…", t("menu.check_updates")), String::new(), false), (t("menu.auto_updates").into(), String::new(), crate::update::prefs().check)],
     };
@@ -8995,45 +9202,55 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
         (2, 0 | 1) => {
             with(|u| u.reshape(k == 1, u.size));
         }
-        (2, 3) => toggle_preview(),
-        (2, 4) => {
+        (2, 2) => {
+            with(|u| {
+                u.windows = !u.windows;
+                u.save_settings();
+                u.run(false); // on: this folder's own view and sort
+            });
+        }
+        (2, 4) => toggle_preview(),
+        (2, 5) => toggle_side(),
+        (2, 7 | 8) => {
+            with(|u| u.set_browse(if u.browse == k as u8 - 6 { 0 } else { k as u8 - 6 }));
+        }
+        (2, 10 | 11) => {
+            with(|u| u.zoom(k == 10));
+        }
+        (2, 12) => {
             with(|u| {
                 u.smooth = !u.smooth;
                 u.save_settings();
             });
         }
-        (2, 5) => toggle_side(),
-        (2, 7 | 8) => {
-            with(|u| u.zoom(k == 7));
-        }
-        (2, 13) => {
+        (2, 17) => {
             with(|u| {
                 u.args.hidden = !u.args.hidden;
                 u.save_settings();
                 u.run(false);
             });
         }
-        (2, 16) => {
+        (2, 20) => {
             with(|u| {
                 u.args.system = !u.args.system;
                 u.save_settings();
                 u.run(false);
             });
         }
-        (2, 17) => {
+        (2, 21) => {
             with(|u| {
                 u.checks = !u.checks;
                 u.save_settings();
                 u.invalidate_all();
             });
         }
-        (2, 18) => {
+        (2, 22) => {
             with(|u| {
                 u.pills = !u.pills;
                 u.save_settings();
             });
         }
-        (2, 14) => {
+        (2, 18) => {
             with(|u| {
                 u.show_ext = !u.show_ext;
                 u.col_gen += 1; // the names laid out again, every pane
@@ -9041,15 +9258,15 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
                 u.invalidate_all();
             });
         }
-        (2, 15) => {
+        (2, 19) => {
             with(|u| {
                 u.folder_color = !u.folder_color;
                 u.save_settings();
                 u.invalidate_all();
             });
         }
-        (2, 10) => themes::open(main),
-        (2, 11) => icons::open(main),
+        (2, 14) => themes::open(main),
+        (2, 15) => icons::open(main),
         (3, 0..=3) => {
             with(|u| {
                 match k {
@@ -9097,6 +9314,7 @@ unsafe fn menu_bar_once(main: HWND, menu: usize) {
             save::set_rules(save::rules()); // saves the on/off
         }
         (4, 4) => apps::open(main),
+        (4, 5) => index::open(main),
         (5, 0) => show_about(main),
         (5, 1) => check_updates(main),
         (5, 2) => {
@@ -9684,8 +9902,10 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
         // menu does, and the click goes no further (no beep)
         WM_SETCURSOR if (l & 0xffff) as u16 == HTERROR as u16
             && matches!((l >> 16) as u32 & 0xffff, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
-            && themes::hwnd().or(apps::hwnd()).or(icons::hwnd()).or(help::hwnd()).or(upd::hwnd()).or(hist::hwnd()).is_some() =>
+            && themes::hwnd().or(apps::hwnd()).or(icons::hwnd()).or(help::hwnd()).or(upd::hwnd()).or(hist::hwnd()).or(index::hwnd()).or(bar::hwnd()).is_some() =>
         {
+            index::dismiss();
+            bar::dismiss();
             themes::dismiss();
             apps::dismiss();
             icons::dismiss();
@@ -9996,6 +10216,20 @@ unsafe extern "system" fn list_proc(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_bar_setting_round_trips_and_fills_in_buttons_it_lacks() {
+        let mut v = bar_default();
+        v.swap(0, 3);
+        (v[2].right, v[5].mode, v[1].on) = (false, 2, false);
+        assert_eq!(bar_parse(&bar_string(&v)), v);
+        assert_eq!(bar_parse(""), bar_default());
+        // a duplicate dropped, a mode it can't show set right, the rest added where they are by default
+        let p = bar_parse("7.1.1.0,7.1.1.1,0.1.0.2");
+        assert_eq!(p.len(), BAR_DEFAULT.len());
+        assert_eq!(p.iter().filter(|b| b.id == 7).collect::<Vec<_>>(), [&BarItem { id: 7, on: true, right: true, mode: 1 }]);
+        assert!(p.contains(&BarItem { id: 0, on: true, right: false, mode: 2 }));
+    }
 
     #[test]
     fn stem_drops_only_a_real_extension() {

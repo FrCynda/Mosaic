@@ -68,6 +68,16 @@ impl ServiceClient {
         }
     }
 
+    /// Have the service scan every drive again from scratch (it restarts to do it).
+    pub fn rebuild(&self) -> Result<(), String> {
+        match self.exchange(&Request::Rebuild) {
+            Ok(Response::Pong { .. }) => Ok(()),
+            Ok(Response::Error(message)) => Err(message),
+            Ok(_) => Err("unexpected response from service".into()),
+            Err(e) => Err(format!("background service unavailable: {e}")),
+        }
+    }
+
     /// One request/response round-trip over a fresh connection.
     fn exchange(&self, request: &Request) -> io::Result<Response> {
         // Fail fast (ZERO timeout): a dead service should degrade now, not stall.

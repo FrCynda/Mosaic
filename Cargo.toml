@@ -1,6 +1,6 @@
 [package]
 name = "mosaic-wrapper"
-version = "1.4.1"
+version = "1.4.2"
 description = "Mosaic: fast NTFS file search (engine adapted from AllTheThings, MIT)"
 edition = "2021"
 
@@ -35,7 +35,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_Memory",
     "Win32_Graphics_Dwm", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_Globalization",
     "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Ole", "Win32_UI_Controls_Dialogs", "Win32_System_SystemServices",
-    "Win32_NetworkManagement_WNet", "Win32_UI_Accessibility",
+    "Win32_NetworkManagement_WNet", "Win32_UI_Accessibility", "Win32_Networking_WinHttp", "Win32_System_Services",
+    "Win32_System_Diagnostics_ToolHelp",
 ] }
 # the native window draws with Direct2D + DirectWrite (features below)
 windows-numerics = "0.2"
@@ -46,6 +47,7 @@ features = [
     "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common", "Win32_Graphics_DirectWrite", "Win32_Graphics_Dxgi_Common",
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Media_MediaFoundation", "Win32_UI_Shell_PropertiesSystem",
     "Win32_Storage_IndexServer", "Win32_Storage_FileSystem", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_System_Ole", "Win32_System_SystemServices",
+    "Win32_System_SecurityCenter", "Win32_System_Wmi", # the Defender exclusion (service::defender)
     "Data_Pdf", "Storage", "Storage_Streams", "Foundation", # the preview pane draws PDF pages with Windows.Data.Pdf
 ]
 

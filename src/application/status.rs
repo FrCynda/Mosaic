@@ -21,6 +21,14 @@ pub struct IndexStatus {
     pub content_done: usize,
     #[serde(default)]
     pub content_total: usize,
+    /// The content index's size in bytes, for Tools > Search index (the GUI can't read the service's folder).
+    #[serde(default)]
+    pub content_bytes: u64,
+    /// Files in the content index, and its entries of deleted files not yet freed (Tools > Search index).
+    #[serde(default)]
+    pub content_docs: u64,
+    #[serde(default)]
+    pub content_deleted: u64,
 }
 
 impl IndexStatus {
@@ -33,6 +41,9 @@ impl IndexStatus {
             changes: 0,
             content_done: 0,
             content_total: 0,
+            content_bytes: 0,
+            content_docs: 0,
+            content_deleted: 0,
         }
     }
 
@@ -45,6 +56,9 @@ impl IndexStatus {
             changes: 0,
             content_done: 0,
             content_total: 0,
+            content_bytes: 0,
+            content_docs: 0,
+            content_deleted: 0,
         }
     }
 
@@ -57,6 +71,9 @@ impl IndexStatus {
             changes: 0,
             content_done: 0,
             content_total: 0,
+            content_bytes: 0,
+            content_docs: 0,
+            content_deleted: 0,
         }
     }
 }

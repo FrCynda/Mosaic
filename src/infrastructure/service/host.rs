@@ -20,7 +20,7 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use crate::application::ipc::{Request, Response, PIPE_NAME, PROTOCOL_VERSION};
+use crate::application::ipc::{Request, Response, PIPE_NAME, PROTOCOL_VERSION, REBUILD_SOON};
 use crate::infrastructure::indexing::Indexer;
 use crate::infrastructure::service::framing::{read_frame, write_frame, MAX_REQUEST};
 use crate::infrastructure::service::pipe::{PipeConnection, PipeServer};
@@ -156,6 +156,8 @@ fn status(
 static LAST_SEARCH: AtomicU64 = AtomicU64::new(0);
 /// Nobody searched for this long: the index's RAM goes back to Windows.
 const IDLE_TRIM_S: u64 = 30;
+/// A rebuild only this long after the service started.
+const REBUILD_GAP_S: u64 = 600;
 
 fn uptime_s() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -287,6 +289,15 @@ fn handle_connection(conn: &mut PipeConnection, indexer: &Indexer) -> std::io::R
             }
         }
         Request::Status => Response::Status(indexer.status()),
+        // any local user may ask: one rebuild per few minutes of uptime caps what that can cost
+        Request::Rebuild if uptime_s() < REBUILD_GAP_S => Response::Error(REBUILD_SOON.into()),
+        Request::Rebuild => {
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(300)); // the answer out first
+                crate::infrastructure::indexing::rebuild()
+            });
+            Response::Pong { protocol_version: PROTOCOL_VERSION }
+        }
         Request::Ping => Response::Pong {
             protocol_version: PROTOCOL_VERSION,
         },

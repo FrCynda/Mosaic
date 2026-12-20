@@ -45,7 +45,7 @@ pub fn write_safe(p: impl AsRef<std::path::Path>, data: impl AsRef<[u8]>) -> std
 use application::SearchOptions;
 use backend::SearchBackend;
 use infrastructure::icons;
-use infrastructure::service::{host, scm};
+use infrastructure::service::{defender, host, scm};
 
 const SVC_DIR: &str = r"C:\Program Files\Mosaic";
 
@@ -347,6 +347,25 @@ fn folder_kind(h: &backend::SearchHandle, path: &str) -> u8 {
     kind
 }
 
+/// A folder sorted by Created or Accessed: the index keeps neither date (the service never does), so its entries take
+/// them from the disk and are sorted here. A first page reads afresh; later pages come from that reading.
+fn by_disk_date(a: &SearchArgs, offset: usize, limit: usize, h: &backend::SearchHandle) -> application::SearchResult {
+    type Last = (String, std::sync::Arc<Vec<application::index::Hit>>, Option<String>, Option<u64>);
+    static LAST: Mutex<Option<Last>> = Mutex::new(None);
+    let o = options(a, offset, limit);
+    let key = format!("{:?}", SearchOptions { offset: 0, limit: 0, ..o.clone() });
+    let kept = LAST.lock().clone().filter(|l| offset > 0 && l.0 == key);
+    let (_, hits, error, stamp) = kept.unwrap_or_else(|| {
+        let mut r = h.search(&options(a, 0, 200_000));
+        r.hits.iter_mut().for_each(direct::disk_dates);
+        application::catalog::sort_hits(&mut r.hits, &o);
+        let l = (key, std::sync::Arc::new(r.hits), r.error, r.stamp);
+        *LAST.lock() = Some(l.clone());
+        l
+    });
+    application::SearchResult { total: hits.len(), took_ms: 0, hits: hits.iter().skip(offset).take(limit).cloned().collect(), error, capped: false, stamp }
+}
+
 fn find(a: &SearchArgs, offset: usize, limit: usize, h: &backend::SearchHandle) -> application::SearchResult {
     let q = match a.q.trim() {
         "home:" => Some(home_query()),
@@ -366,6 +385,9 @@ fn find(a: &SearchArgs, offset: usize, limit: usize, h: &backend::SearchHandle) 
     let q = a.q.trim_start().to_ascii_lowercase();
     let folder_listing = q.starts_with("child:") || q.starts_with("descendant:");
     if (folder_listing || (!a.tags && !a.content)) && hashq.is_none() && fieldq.is_none() {
+        if folder_listing && matches!(a.sort.as_str(), "created" | "accessed") {
+            return by_disk_date(a, offset, limit, h);
+        }
         return h.search(&options(a, offset, limit));
     }
     if a.tags || fieldq.is_some() {
@@ -452,6 +474,40 @@ fn type_cache(ext: &Option<String>, dir: bool) -> String {
 }
 
 // ---- entry point --------------------------------------------------------------------------------------------
+/// Every other running Mosaic process ended (the app, its helpers, a service that would not stop).
+fn quit_others() {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+    const NAMES: [&str; 5] = ["mosaic.exe", "mosaic-thumbs.exe", "mosaic-dialogs.exe", "mosaic-content.exe", "mosaic-index.exe"];
+    let mut ended = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut e) != 0;
+        while more {
+            let name = String::from_utf16_lossy(&e.szExeFile[..e.szExeFile.iter().position(|&c| c == 0).unwrap_or(0)]);
+            if e.th32ProcessID != std::process::id() && NAMES.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, e.th32ProcessID);
+                if !h.is_null() {
+                    TerminateProcess(h, 1);
+                    ended.push(h);
+                }
+            }
+            more = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+        for h in ended {
+            WaitForSingleObject(h, 5000);
+            CloseHandle(h);
+        }
+    }
+}
+
 /// Elevated one-shots: the exe is copied under Program Files (admin-writable only) before it is registered as the
 /// SYSTEM service, so a normal user can't swap the binary the service runs.
 fn admin(arg: &str) -> i32 {
@@ -473,10 +529,24 @@ fn admin(arg: &str) -> i32 {
                 copied = copy();
             }
             copied.map_err(|e| e.to_string())?;
-            scm::install(dst)?;
+            scm::install(dst.clone())?;
+            if defender::active() {
+                let _ = defender::exclusion("Add", &dst);
+            }
             scm::start()
         })(),
-        "--svc-uninstall" => scm::uninstall(),
+        "--svc-uninstall" => {
+            if defender::active() {
+                let _ = defender::exclusion("Remove", &PathBuf::from(SVC_DIR).join("mosaic-index.exe"));
+            }
+            scm::uninstall()
+        }
+        // the installer's first step (from its temp copy) and the uninstaller's: so the files can be replaced
+        "--svc-quit" => {
+            let _ = scm::stop();
+            quit_others();
+            Ok(())
+        }
         "--svc-start" => scm::start(),
         "--svc-stop" => scm::stop(),
         _ => return 2,
@@ -715,5 +785,43 @@ fn main() {
         // exe copy failed (read-only folder, or the copy is running and locked): run here instead
         native::app_id("local.mosaic.native");
         native::run();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // the running service on a throwaway folder: cargo test --release -- --ignored
+    #[test]
+    #[ignore]
+    fn a_folder_sorts_by_created_dates_read_from_the_disk() {
+        use std::os::windows::fs::FileTimesExt;
+        let d = std::env::temp_dir().join("mosaic-createdsort");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let now = std::time::SystemTime::now();
+        for (name, days) in [("a.txt", 1), ("b.txt", 3), ("c.txt", 2)] {
+            let f = std::fs::File::create(d.join(name)).unwrap();
+            f.set_times(std::fs::FileTimes::new().set_created(now - std::time::Duration::from_secs(days * 86400))).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3)); // the index sees them
+        let a = super::SearchArgs {
+            q: format!("child:\"{}\"", d.display()),
+            cat: String::new(),
+            sort: "created".into(),
+            dir: "asc".into(),
+            meta: String::new(),
+            tags: false,
+            content: false,
+            match_case: false,
+            whole_word: false,
+            regex: false,
+            diacritics: false,
+            hidden: true,
+            system: true,
+        };
+        let r = super::find(&a, 0, 10, &super::SearchBackend::detect().handle());
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(r.hits.iter().map(|h| h.name.as_str()).collect::<Vec<_>>(), ["b.txt", "c.txt", "a.txt"]);
+        assert!(r.hits.iter().all(|h| h.created > 0));
     }
 }

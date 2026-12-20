@@ -1,7 +1,9 @@
 ﻿; Mosaic installer. Build everything with ..\build.ps1 (it runs cargo, then ISCC on this file).
 ; One UAC prompt at install: the app goes to Program Files and the background index service is installed and
-; started by the installer itself, so nothing is left for the user to set up.
-#define Version "1.4.1"
+; started by the installer itself, so nothing is left for the user to set up. The installer starts no Windows tools
+; (PowerShell, sc.exe, taskkill): antivirus behaviour checks flag an installer that does. Mosaic's own --svc-* steps
+; do that work, the Defender exclusion included (only while Defender is the antivirus that is on).
+#define Version "1.4.2"
 
 [Setup]
 AppId={{6B0A8E52-3F0B-4C57-9B7E-7E5D2A1C4F10}
@@ -27,6 +29,8 @@ CloseApplications=no
 ; the unstamped base; the first [Run] step turns it into the four named exes (native::dist) with the chosen icons, then it is deleted
 Source: "..\dist\mosaic-base.exe"; DestDir: "{app}"; Flags: ignoreversion deleteafterinstall
 Source: "..\dist\prev\*.bmp"; DestDir: "{tmp}"; Flags: dontcopy
+; the same exe again, for PrepareToInstall to run before anything is replaced
+Source: "..\dist\mosaic-base.exe"; DestDir: "{tmp}"; Flags: dontcopy
 
 [Registry]
 ; Tools > File windows… starts mosaic-dialogs.exe with Windows; gone with the app
@@ -49,21 +53,17 @@ Type: files; Name: "{userprograms}\Mosaic.lnk"
 
 [Run]
 Filename: "{app}\mosaic-base.exe"; Parameters: "--dist ""{app}"" {code:IconArgs}"; Flags: runhidden waituntilterminated; StatusMsg: "Creating Mosaic..."
-; Defender would otherwise scan every file the indexer reads (it used ~5 cores doing so). Only this process, by its full
-; path (admin-writable folder, so nothing else can sit at that path); not the index folder, not any other program.
-Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -Command ""try {{ Add-MpPreference -ExclusionProcess '{app}\mosaic-index.exe' -ErrorAction Stop } catch {{ }"""; Flags: runhidden waituntilterminated
 ; make Explorer re-read icons so shortcuts and folders pick up the chosen icon set
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden waituntilterminated
-; registers the service (it copies the exe to {app}\mosaic-index.exe) and starts it
+; registers the service (it copies the exe to {app}\mosaic-index.exe) and starts it; with Defender on, leaves that exe
+; out of its scanning (it would otherwise scan every file the indexer reads, ~5 cores): only it, by its full path
+; (admin-writable folder, so nothing else can sit there)
 Filename: "{app}\mosaic.exe"; Parameters: "--svc-setup"; Flags: runhidden waituntilterminated; StatusMsg: "Installing the indexing service..."
-; keep a taskbar pin from the old install working
-Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -Command ""$l=Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'; Get-ChildItem $l -Filter 'Mosaic*.lnk' -ErrorAction SilentlyContinue | ForEach-Object {{ $s=(New-Object -ComObject WScript.Shell).CreateShortcut($_.FullName); $s.TargetPath='{app}\mosaic.exe'; $s.IconLocation='{app}\mosaic.exe,0'; $s.Save() }"""; Flags: runhidden runasoriginaluser
 Filename: "{app}\mosaic.exe"; Description: "Launch Mosaic"; Flags: nowait postinstall skipifsilent runasoriginaluser
 ; started by Mosaic's own updater (Setup.exe /SILENT /RELAUNCH=1): it was closed to be replaced
 Filename: "{app}\mosaic.exe"; Flags: nowait postinstall skipifnotsilent runasoriginaluser; Check: Relaunch
 
 [UninstallRun]
-Filename: "powershell.exe"; Parameters: "-NoProfile -WindowStyle Hidden -Command ""try {{ Remove-MpPreference -ExclusionProcess '{app}\mosaic-index.exe' -ErrorAction Stop } catch {{ }"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveDefenderExclusion"
 Filename: "{app}\mosaic.exe"; Parameters: "--svc-uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
 
 [UninstallDelete]
@@ -81,34 +81,21 @@ begin
   Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
-procedure Kill(const Image: String);
-var R: Integer;
-begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ' + Image, '', SW_HIDE, ewWaitUntilTerminated, R);
-end;
-
-// stop the running app, helpers and service so their exes can be replaced
-procedure StopMosaic;
-var R: Integer;
-begin
-  Exec(ExpandConstant('{sys}\sc.exe'), 'stop AllTheThingsSvc', '', SW_HIDE, ewWaitUntilTerminated, R);
-  Kill('mosaic.exe');
-  Kill('mosaic-thumbs.exe');
-  Kill('mosaic-dialogs.exe');
-  Kill('mosaic-content.exe');
-  Kill('mosaic-index.exe');
-  Sleep(1000);
-end;
-
+// stop the running app, helpers and service so their exes can be replaced: Mosaic's own --svc-quit, from this
+// setup's copy (an installed one may be too old to know it)
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var R: Integer;
 begin
-  StopMosaic;
+  ExtractTemporaryFile('mosaic-base.exe');
+  Exec(ExpandConstant('{tmp}\mosaic-base.exe'), '--svc-quit', '', SW_HIDE, ewWaitUntilTerminated, R);
   Result := '';
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var R: Integer;
 begin
-  if CurUninstallStep = usUninstall then StopMosaic;
+  if CurUninstallStep = usUninstall then
+    Exec(ExpandConstant('{app}\mosaic.exe'), '--svc-quit', '', SW_HIDE, ewWaitUntilTerminated, R);
 end;
 
 // ---- icon presets: pick a role (radio), then click a tile ----

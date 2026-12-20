@@ -71,6 +71,8 @@ pub enum ChangeEvent {
     /// A file was created or modified; `mtime` is Unix seconds (0 if unknown).
     Upserted { path: String, mtime: i64, size: i64 },
     Deleted { path: String },
+    /// A folder was renamed or moved: everything under it now has a new path.
+    Moved { from: String, to: String },
 }
 
 /// Where a watcher reports [`ChangeEvent`]s, for anything beyond the filename index itself to
@@ -227,30 +229,42 @@ fn apply_op(idx: &mut SearchIndex, op: Op, sink: Option<&ChangeSink>) {
             }
         }
         Op::Relink(record_no, links) => {
-            let want = sink.is_some() && !links[0].is_dir;
-            let (mtime, size) = (crate::application::index::filetime_to_unix_s(links[0].modified_ft) as i64, links[0].size.unwrap_or(0) as i64);
+            let old = sink.and_then(|_| idx.path_of(record_no as u32));
+            let what = (links[0].is_dir, links[0].modified_ft, links[0].size);
             idx.apply_delete(record_no);
             for raw in links {
                 idx.apply_link(raw);
             }
-            if want {
-                if let (Some(tx), Some(path)) = (sink, idx.path_of(record_no as u32)) {
-                    let _ = tx.send(ChangeEvent::Upserted { path, mtime, size });
-                }
-            }
+            report(idx, record_no as u32, what, old, sink);
         }
         // resolved after upserting: a newly-created record has no path until it's linked in
         Op::Upsert(raw) => {
-            let want = sink.is_some() && !raw.is_dir;
-            let (record_no, mtime, size) = (raw.record_no as u32, crate::application::index::filetime_to_unix_s(raw.modified_ft) as i64, raw.size.unwrap_or(0) as i64);
+            // and before: a rename or move is an upsert of a record that had another path
+            let old = sink.and_then(|_| idx.path_of(raw.record_no as u32));
+            let (record_no, what) = (raw.record_no as u32, (raw.is_dir, raw.modified_ft, raw.size));
             idx.apply_upsert(raw);
-            if want {
-                if let (Some(tx), Some(path)) = (sink, idx.path_of(record_no)) {
-                    let _ = tx.send(ChangeEvent::Upserted { path, mtime, size });
-                }
-            }
+            report(idx, record_no, what, old, sink);
         }
     }
+}
+
+/// Tell the content index about `record` (is it a folder, its modified FILETIME and size), now at its new path, before
+/// at `old`: a file is new or changed there (and gone from `old`); a folder that moved moves everything under it. A
+/// folder's other changes mean nothing to it.
+fn report(idx: &SearchIndex, record: u32, (is_dir, modified_ft, size): (bool, u64, Option<u64>), old: Option<String>, sink: Option<&ChangeSink>) {
+    let (Some(tx), Some(path)) = (sink, idx.path_of(record)) else { return };
+    let old = old.filter(|o| *o != path);
+    if is_dir {
+        if let Some(from) = old {
+            let _ = tx.send(ChangeEvent::Moved { from, to: path });
+        }
+        return;
+    }
+    if let Some(old) = old {
+        let _ = tx.send(ChangeEvent::Deleted { path: old });
+    }
+    let (mtime, size) = (crate::application::index::filetime_to_unix_s(modified_ft) as i64, size.unwrap_or(0) as i64);
+    let _ = tx.send(ChangeEvent::Upserted { path, mtime, size });
 }
 
 impl Drop for UsnWatcher {
@@ -466,4 +480,33 @@ fn enrich(mut raw: RawRecord, file_ref: u64, reader: Option<&MftReader>) -> RawR
         raw.attributes = meta.attributes;
     }
     raw
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renames_and_moves_reach_the_content_index() {
+        let raw = |record_no, parent_no, name: &str, is_dir| RawRecord { record_no, parent_no, seq: 0, parent_seq: 0, name: name.into(), is_dir, size: Some(1), modified_ft: 0, created_ft: 0, accessed_ft: 0, attributes: 0 };
+        let mut idx = SearchIndex::from_parts('C', Vec::new(), Vec::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut heard = |op| {
+            apply_op(&mut idx, op, Some(&tx));
+            rx.try_iter()
+                .map(|e| match e {
+                    ChangeEvent::Upserted { path, .. } => format!("+{path}"),
+                    ChangeEvent::Deleted { path } => format!("-{path}"),
+                    ChangeEvent::Moved { from, to } => format!("{from} > {to}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(heard(Op::Upsert(raw(10, 5, "a", true))).is_empty()); // a new folder: nothing to read
+        assert_eq!(heard(Op::Upsert(raw(20, 10, "x.txt", false))), [r"+C:\a\x.txt"]);
+        assert_eq!(heard(Op::Upsert(raw(20, 10, "x.txt", false))), [r"+C:\a\x.txt"]); // changed in place
+        assert_eq!(heard(Op::Upsert(raw(20, 10, "y.txt", false))), [r"-C:\a\x.txt", r"+C:\a\y.txt"]); // renamed
+        assert_eq!(heard(Op::Upsert(raw(10, 5, "b", true))), [r"C:\a > C:\b"]); // the folder renamed
+        assert!(heard(Op::Upsert(raw(10, 5, "b", true))).is_empty()); // the folder touched, not moved
+        assert_eq!(heard(Op::Delete(20)), [r"-C:\b\y.txt"]);
+    }
 }

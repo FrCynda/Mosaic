@@ -4,6 +4,7 @@
 //! `presentation::backend`.
 
 pub mod client;
+pub mod defender;
 pub mod framing;
 pub mod host;
 pub mod pipe;

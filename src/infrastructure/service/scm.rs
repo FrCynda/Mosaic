@@ -12,7 +12,8 @@ use std::ffi::{OsStr, OsString};
 use std::time::{Duration, Instant};
 
 use windows_service::service::{
-    ServiceAccess, ServiceErrorControl, ServiceInfo, ServiceStartType, ServiceState, ServiceType,
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
+    ServiceState, ServiceType,
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
@@ -67,14 +68,32 @@ pub fn install(exe: std::path::PathBuf) -> Result<(), String> {
     }
     // Best-effort, also for an existing install: restart after a crash or a kill (2 s, 5 s, then 30 s; the count
     // resets after a day), and let signed-in users start it (RP for IU), so the GUI can bring it back without an
-    // admin prompt. Users still can't stop, reconfigure or delete it.
-    let sc = |args: &[&str]| {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("sc.exe").args(args).creation_flags(0x0800_0000).status();
-    };
-    sc(&["failure", SERVICE_NAME, "reset=", "86400", "actions=", "restart/2000/restart/5000/restart/30000"]);
-    sc(&["sdset", SERVICE_NAME, "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"]);
+    // admin prompt. Users still can't stop, reconfigure or delete it. (By the SCM's API, not by starting sc.exe.)
+    if let Ok(service) = manager.open_service(SERVICE_NAME, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::WRITE_DAC) {
+        let restart = |ms| ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_millis(ms) };
+        let _ = service.update_failure_actions(ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
+            reboot_msg: None,
+            command: None,
+            actions: Some(vec![restart(2000), restart(5000), restart(30000)]),
+        });
+        set_dacl(&service, "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)");
+    }
     Ok(())
+}
+
+fn set_dacl(service: &windows_service::service::Service, sddl: &str) {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    use windows_sys::Win32::System::Services::SetServiceObjectSecurity;
+    let mut sd = std::ptr::null_mut();
+    unsafe {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(crate::wz(sddl).as_ptr(), 1, &mut sd, std::ptr::null_mut()) != 0 {
+            SetServiceObjectSecurity(service.raw_handle(), DACL_SECURITY_INFORMATION, sd);
+            LocalFree(sd);
+        }
+    }
 }
 
 /// Stop (if running) and delete the service. Idempotent — an already-absent
@@ -98,6 +117,11 @@ pub fn uninstall() -> Result<(), String> {
         }
     }
     service.delete().map_err(friendly)
+}
+
+/// Whether the service is registered at all, running or not (one restarting counts): an unelevated caller may ask.
+pub fn installed() -> bool {
+    manager(ServiceManagerAccess::CONNECT).is_ok_and(|m| m.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS).is_ok())
 }
 
 /// Start the service. A service already running (or starting) is success.

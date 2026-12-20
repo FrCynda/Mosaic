@@ -516,6 +516,10 @@ pub(super) enum TA {
     RuleDel(usize),
     Rebind(&'static str),
     KeysReset,
+    Refresh,
+    BarHide(u8),
+    BarCustomize,
+    BarReset,
 }
 
 /// Menu entries being made, and what each does.
@@ -2781,6 +2785,22 @@ pub(super) unsafe fn tab_act(a: TA) {
                 u.save_settings();
             });
         }
+        TA::Refresh => {
+            with(|u| u.run(true));
+        }
+        TA::BarHide(id) => {
+            with(|u| {
+                u.bar.iter_mut().filter(|b| b.id == id).for_each(|b| b.on = false);
+                save(u);
+            });
+        }
+        TA::BarCustomize => super::bar::open(main),
+        TA::BarReset => {
+            with(|u| {
+                (u.bar, (u.bar_gap, u.bar_pad)) = (bar_default(), BAR_SPACING);
+                save(u);
+            });
+        }
     }
     with(|u| {
         u.autosave(false);
@@ -3139,6 +3159,17 @@ impl Ui {
         ]
     }
     /// Everything about tabs: the menu bar's Tabs, and a right-click on the strip's empty part.
+    /// The status bar's menu: Refresh; the button `at` hidden; the customize window; the bar as it came.
+    pub(super) fn bar_menu(&self, at: Option<u8>, mb: &mut Mb) -> Vec<MItem> {
+        let mut v = vec![mb.it(t("menu.refresh"), "F5", false, TA::Refresh), sep()];
+        if let Some(id) = at {
+            v.push(mb.it(t("bar.hide"), "", false, TA::BarHide(id)));
+        }
+        v.push(mb.it(&format!("{}…", t("bar.title")), "", false, TA::BarCustomize));
+        v.push(mb.it(t("bar.reset"), "", false, TA::BarReset));
+        v
+    }
+
     pub(super) fn tabs_menu(&self, mb: &mut Mb) -> Vec<MItem> {
         let p = &self.tp;
         let ws = load_workspaces();
@@ -3220,6 +3251,7 @@ pub(super) unsafe fn main_menu(main: HWND, x: i32, y: i32) -> bool {
         let hit = u.hits.iter().find(|(r, _)| inside(r, x, y)).map(|h| h.1);
         let mut mb = Mb::default();
         let items = match hit {
+            _ if y >= u.status_top && y < u.status_bot => u.bar_menu(hit.and_then(bar_id), &mut mb),
             Some(Hit::Tab(k) | Hit::TabClose(k)) => u.tab_menu(k, &mut mb),
             Some(Hit::Group(g)) => u.group_menu(g, &mut mb),
             Some(Hit::Gutter(s)) => u.layout_menu(Some(s), None, &mut mb),

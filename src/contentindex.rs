@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 use tantivy::collector::TopDocs;
 use tantivy::directory::error::{DeleteError, LockError, OpenReadError, OpenWriteError};
 use tantivy::directory::MmapDirectory;
+use tantivy::merge_policy::{LogMergePolicy, MergeCandidate, MergePolicy};
 use tantivy::query::{QueryParser, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, OwnedValue, Schema, FAST, STORED, STRING, TEXT};
 use tantivy::{doc, Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
@@ -31,6 +32,9 @@ const MAX_MERGE_DOCS: usize = 100_000;
 /// one, ~11 GB a day; 100: tens of docs but MBs of logs) was rewritten every few live batches to take in a few KB.
 /// Without a floor, segments merge only with ones their own size, so a document is rewritten once per class it climbs.
 const MIN_MERGE_LAYER: u32 = 1;
+/// A segment over 1/DEAD_SHARE deleted is rewritten alone, whatever its size ([`Policy`]): each deleted document's
+/// space then costs (DEAD_SHARE - 1)x its size in writes to win back, and at most a third of the index is dead.
+const DEAD_SHARE: u32 = 3;
 const CHUNK: usize = 20_000; // files whose paths the bulk scan holds at once
 /// Live changes are applied at most this often: a file rewritten constantly is extracted once per window.
 const LIVE_BATCH: std::time::Duration = std::time::Duration::from_secs(60);
@@ -49,7 +53,8 @@ const HOT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(6 * 360
 /// The service (SYSTEM) indexes every user's files, so before its first use it makes `%ProgramData%\Mosaic` its
 /// and the administrators' alone ([`lock`]); without a service the index is the user's own and stays open.
 fn dir() -> PathBuf {
-    let root = PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join("Mosaic");
+    let index = location();
+    let root = index.parent().unwrap_or(&index).to_path_buf();
     static LOCKED: std::sync::Once = std::sync::Once::new();
     LOCKED.call_once(|| {
         if lock::elevated() {
@@ -58,7 +63,25 @@ fn dir() -> PathBuf {
             }
         }
     });
-    root.join("contentindex")
+    index
+}
+
+/// Where the content index is (shown in Tools > Search index).
+pub fn location() -> PathBuf {
+    PathBuf::from(std::env::var_os("ProgramData").unwrap_or_else(|| r"C:\ProgramData".into())).join(r"Mosaic\contentindex")
+}
+
+/// The content index's (files in it, entries of deleted files not yet freed), for Tools > Search index.
+pub fn counts() -> (u64, u64) {
+    engine().map_or((0, 0), |e| {
+        let s = e.reader.searcher();
+        (s.num_docs(), s.segment_readers().iter().map(|r| r.num_deleted_docs() as u64).sum())
+    })
+}
+
+/// The content index's size in bytes, for Tools > Search index.
+pub fn size() -> u64 {
+    std::fs::read_dir(dir()).map_or(0, |rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum())
 }
 
 /// Keeping the content index from other users: plain users may read what `%ProgramData%` holds, and make a folder
@@ -230,10 +253,10 @@ impl Engine {
         let mut w = self.writer.lock();
         if w.is_none() {
             let writer = self.index.writer_with_num_threads(3, WRITER_BUDGET)?;
-            let mut policy = tantivy::merge_policy::LogMergePolicy::default();
+            let mut policy = LogMergePolicy::default();
             policy.set_max_docs_before_merge(MAX_MERGE_DOCS);
             policy.set_min_layer_size(MIN_MERGE_LAYER);
-            writer.set_merge_policy(Box::new(policy));
+            writer.set_merge_policy(Box::new(Policy(policy)));
             *w = Some(writer);
         }
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -249,6 +272,24 @@ impl Engine {
             w.add_document(doc!(f.path => path, f.mtime => mtime, f.size => size, f.body => body))?;
             Ok(())
         })
+    }
+
+    /// The documents under `dir` (ending in `\`): paths from it up to the same with `]`, the character after `\`.
+    fn under(&self, dir: &str) -> tantivy::query::RangeQuery {
+        let end = format!("{}]", &dir[..dir.len() - 1]);
+        tantivy::query::RangeQuery::new_str_bounds("path".into(), std::ops::Bound::Included(dir), std::ops::Bound::Excluded(&end))
+    }
+
+    fn any_under(&self, dir: &str) -> bool {
+        self.reader.searcher().search(&self.under(dir), &tantivy::collector::Count).is_ok_and(|n| n > 0)
+    }
+
+    /// Drop every document under `dir` (ending in `\`). Whether there were any.
+    fn remove_under(&self, dir: &str) -> tantivy::Result<bool> {
+        if !self.any_under(dir) {
+            return Ok(false);
+        }
+        self.with_writer(|w| w.delete_query(Box::new(self.under(dir))).map(|_| true))
     }
 
     fn remove(&self, path: &str) -> tantivy::Result<()> {
@@ -318,6 +359,50 @@ impl Engine {
         self.release()
     }
 
+    /// Drop the documents of files that no longer exist, and of ones never indexed now ([`excluded`]). A full pass only
+    /// walks the files that do, so one deleted while nothing heard it (Mosaic off and the journal wrapped, or a crash)
+    /// stayed for good. `known` (sorted [`path_key`]s) is the pass's file list: those exist, and only the rest are
+    /// looked up on disk (one lookup each, slow on a hard drive). How many went.
+    fn sweep(&self, known: &[u64]) -> tantivy::Result<usize> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let gone = |p: &str| excluded(p) || std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        // a few thousand at a time, each looked at again under the writer's lock (live batches wait meanwhile): one
+        // recreated, and indexed again live, since the walk below stays
+        let drop = |dead: &mut Vec<String>| -> tantivy::Result<usize> {
+            let n = if dead.is_empty() {
+                0
+            } else {
+                self.with_writer(|w| {
+                    let mut n = 0;
+                    for p in dead.iter().filter(|p| gone(p)) {
+                        w.delete_term(Term::from_field_text(self.fields.path, p));
+                        n += 1;
+                    }
+                    Ok(n)
+                })?
+            };
+            dead.clear();
+            Ok(n)
+        };
+        let (mut dead, mut n) = (Vec::new(), 0);
+        for sr in self.reader.searcher().segment_readers() {
+            let store = sr.get_store_reader(1)?;
+            for d in store.iter::<TantivyDocument>(sr.alive_bitset()) {
+                BULK_DONE.fetch_add(1, Relaxed);
+                if let Some(OwnedValue::Str(p)) = d?.get_first(self.fields.path) {
+                    // not on a drive that's missing as a whole: that's unplugged, not deleted
+                    if known.binary_search(&path_key(p)).is_err() && gone(p) && !gone(p.get(..3).unwrap_or(p)) {
+                        dead.push(p.to_string());
+                        if dead.len() == 4096 {
+                            n += drop(&mut dead)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(n + drop(&mut dead)?)
+    }
+
     /// The stored `(mtime, size)` of `path`'s current document, if indexed — lets a caller skip
     /// re-extracting a file whose content hasn't changed since it was last indexed.
     fn get(&self, path: &str) -> Option<(i64, i64)> {
@@ -379,6 +464,46 @@ fn open_index(dir: &Path, schema: Schema) -> tantivy::Result<Index> {
     Index::open_or_create(Dir { inner: MmapDirectory::open(dir)?, root: dir.to_path_buf() }, schema)
 }
 
+/// The log policy set up in `with_writer`, plus: a segment over 1/[`DEAD_SHARE`] deleted is rewritten alone. A delete
+/// only marks a document, and the log policy never takes a segment past `MAX_MERGE_DOCS`, so a big segment's deleted
+/// documents kept their space for good (1.7 GB of a 5.7 GB index). Its own rule for this rewrites a whole level.
+#[derive(Debug)]
+struct Policy(LogMergePolicy);
+
+impl MergePolicy for Policy {
+    fn compute_merge_candidates(&self, segments: &[tantivy::SegmentMeta]) -> Vec<MergeCandidate> {
+        let mut c = self.0.compute_merge_candidates(segments);
+        let taken: std::collections::HashSet<_> = c.iter().flat_map(|m| m.0.iter().copied()).collect();
+        let dead: Vec<_> = segments.iter().filter(|s| s.num_deleted_docs() * DEAD_SHARE > s.max_doc() && !taken.contains(&s.id())).collect();
+        if dead.is_empty() {
+            return c;
+        }
+        // the rewrite stands beside the old segment until it's done: on a nearly full disk it would fail, and be set off
+        // again by every commit, GBs written each time for nothing. Twice its size free, or it waits for room.
+        let d = dir();
+        let mut free = free_bytes(&d);
+        for s in dead {
+            let size: u64 = s.list_files().iter().filter_map(|f| std::fs::metadata(d.join(f)).ok()).map(|m| m.len()).sum();
+            if free.is_some_and(|f| f > 2 * size) {
+                free = free.map(|f| f - size); // the ones before it take their share
+                c.push(MergeCandidate(vec![s.id()]));
+            }
+        }
+        c
+    }
+}
+
+/// Free bytes on `d`'s volume (for this account), if it can tell.
+fn free_bytes(d: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let root = d.ancestors().last().unwrap_or(d); // `C:\`: there even before the index folder is
+    let w: Vec<u16> = root.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: a NUL-terminated path; the out-pointer is a live u64, the others may be null
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
 /// `MmapDirectory`, except for how `meta.json` (and `.managed.json`) gets replaced. Tantivy's own
 /// `atomic_write` renames with plain `MoveFileExW`, which fails with "access denied" whenever
 /// anything else has the target open at that instant — the reader reloading on another thread,
@@ -402,6 +527,12 @@ impl tantivy::Directory for Dir {
         self.inner.exists(p)
     }
     fn open_write(&self, p: &Path) -> Result<tantivy::directory::WritePtr, OpenWriteError> {
+        // tantivy's own threads, merging and writing segments, write GBs: each goes to background mode as it opens
+        // its first file (only a thread can set its own)
+        thread_local!(static SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if !SEEN.replace(true) && std::thread::current().name().is_some_and(|n| n.starts_with("merge_thread") || n.starts_with("thrd-tantivy-index")) {
+            background(true);
+        }
         self.inner.open_write(p)
     }
     fn atomic_read(&self, p: &Path) -> Result<Vec<u8>, OpenReadError> {
@@ -425,6 +556,15 @@ impl tantivy::Directory for Dir {
     fn sync_directory(&self) -> std::io::Result<()> {
         self.inner.sync_directory()
     }
+}
+
+/// Background mode for the calling thread (Windows lets only a thread set its own): very low I/O priority and low
+/// memory priority, so the index's bulk work (merges, the full pass, the sweep) gives way to anything else on the disk.
+/// On a hard drive a GB merge or the pass's reads otherwise slow every program for minutes.
+fn background(on: bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+    // SAFETY: the calling thread's pseudo-handle
+    unsafe { SetThreadPriority(GetCurrentThread(), if on { THREAD_MODE_BACKGROUND_BEGIN } else { THREAD_MODE_BACKGROUND_END }) };
 }
 
 /// Re-indexes one file's already-extracted text. A no-op call still costs a delete+add (tantivy
@@ -525,6 +665,15 @@ pub fn progress() -> Option<(usize, usize)> {
 /// DLL takes down that throwaway child, never this process.
 /// Whether it wrote anything to the index.
 fn index_file(path: &str, mtime: i64, size: i64) -> bool {
+    // never an online-only cloud file (OneDrive and the like): reading it would download it. Whatever text it had
+    // when it was local stays indexed
+    use std::os::windows::fs::MetadataExt;
+    const OFFLINE: u32 = 0x1000;
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0) {
+        return false;
+    }
     if let Some(body) = crate::extract::local_text(path) {
         if let Some(body) = worth_indexing(path, &body) {
             upsert(path, mtime, size, body);
@@ -652,6 +801,11 @@ fn skip_key(path: &str, mtime: i64, size: i64) -> u64 {
     h
 }
 
+/// A path's FNV-1a, for the sweep's list of the files a pass walked (8 bytes each).
+fn path_key(path: &str) -> u64 {
+    path.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+}
+
 fn skip_load() {
     let sorted = std::fs::read(skip_path()).unwrap_or_default().chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
     *SKIP.lock() = Some(Skip { sorted, added: Default::default() });
@@ -682,7 +836,12 @@ pub fn take_done() -> bool {
     let _ = std::fs::remove_file(done_path());
     // left by a build that purged Windows/ProgramData/AppData from the index: one full pass brings them back
     let purged = std::fs::remove_file(dir().with_file_name("contentscope1")).is_ok();
-    done && !purged && trimmed_path().exists()
+    done && !purged && trimmed_path().exists() && swept_path().exists()
+}
+
+/// Written once a full pass has swept the index ([`Engine::sweep`]): indexes from before it have one more pass.
+fn swept_path() -> PathBuf {
+    dir().with_file_name("contentsweep1")
 }
 
 /// Written once the index went through [`trim`]: until then the next bulk pass starts with it.
@@ -748,9 +907,11 @@ fn skip_save() {
 pub fn bulk_index(total: usize, chunk: impl Fn(usize, usize) -> Option<Vec<(String, i64, i64)>> + Sync) -> bool {
     use rayon::prelude::*;
     use std::sync::atomic::Ordering::Relaxed;
-    BULK_TOTAL.store(total, Relaxed);
+    // the files, then the sweep's look at every document (the status line counts both)
+    BULK_TOTAL.store(total + engine().map_or(0, |e| e.reader.searcher().num_docs() as usize), Relaxed);
     BULK_DONE.store(0, Relaxed);
     skip_load();
+    let known = Mutex::new(Vec::with_capacity(total));
     // `chunk(from, n)` builds the paths of files `from..from + n` only when their turn comes: memory stays flat
     // however many files there are. `None` (the index was rebuilt meanwhile) ends the pass unfinished: the caller starts another on a fresh list.
     let scan = || {
@@ -759,8 +920,9 @@ pub fn bulk_index(total: usize, chunk: impl Fn(usize, usize) -> Option<Vec<(Stri
                 skip_save();
             }
             let Some(files) = chunk(from, CHUNK) else { return false };
+            known.lock().extend(files.iter().map(|(path, ..)| path_key(path)));
             files.par_iter().for_each(|(path, mtime, size)| {
-                if !is_own(path) && !skipped(path, *mtime, *size) && engine().ok().and_then(|e| e.get(path)) != Some((*mtime, *size)) {
+                if !excluded(path) && !skipped(path, *mtime, *size) && engine().ok().and_then(|e| e.get(path)) != Some((*mtime, *size)) {
                     index_file(path, *mtime, *size);
                 }
                 let n = BULK_DONE.fetch_add(1, Relaxed) + 1;
@@ -775,7 +937,7 @@ pub fn bulk_index(total: usize, chunk: impl Fn(usize, usize) -> Option<Vec<(Stri
     // minutes (hours on a fresh index), and rayon only serves a job from outside its pool once a worker
     // runs out of work — so a name search, or the USN watcher's re-sort, would wait out the whole scan
     // (holding the catalog lock, which stalls the watcher and with it every live update)
-    let complete = match rayon::ThreadPoolBuilder::new().num_threads(std::thread::available_parallelism().map_or(4, |n| n.get() / 2).max(2)).thread_name(|i| format!("content-scan-{i}")).build() {
+    let complete = match rayon::ThreadPoolBuilder::new().num_threads(std::thread::available_parallelism().map_or(4, |n| n.get() / 2).max(2)).thread_name(|i| format!("content-scan-{i}")).start_handler(|_| background(true)).build() {
         Ok(pool) => pool.install(scan),
         Err(_) => scan(),
     };
@@ -783,10 +945,22 @@ pub fn bulk_index(total: usize, chunk: impl Fn(usize, usize) -> Option<Vec<(Stri
     skip_save();
     *SKIP.lock() = None;
     if complete {
+        let mut known = known.into_inner();
+        known.sort_unstable();
+        background(true);
+        let swept = engine().and_then(|e| e.sweep(&known).map_err(|e| e.to_string()));
+        background(false);
+        if let Ok(n) = swept {
+            if n > 0 {
+                commit();
+            }
+            let _ = std::fs::write(swept_path(), b"");
+        }
         mark_complete();
     }
     BULK_TOTAL.store(0, Relaxed); // done: progress() reports nothing more
-    release_writer();
+    // the writer stays open: closing it waits out every merge (a GB one, at background priority, takes many minutes)
+    // under its lock, stalling the next pass and the live batches. The next live batch closes it, off that lock.
     complete
 }
 
@@ -802,25 +976,42 @@ type Waiting = Option<(i64, i64)>;
 /// Whether a change still has work to do in a batch. A deleted file without a document has none (most churn: temp
 /// files made and deleted within the day): dropped when heard, not held in memory until its batch.
 fn worth_keeping(path: &str, w: Waiting) -> bool {
-    w.is_some() || engine().map_or(true, |e| e.get(path).is_some())
+    w.is_some() || engine().map_or(true, |e| if is_under(path) { e.any_under(path) } else { e.get(path).is_some() })
+}
+
+/// A pending entry for everything under a folder (its path and a `\`): where a moved folder's files were.
+fn is_under(path: &str) -> bool {
+    path.ends_with('\\')
+}
+
+/// Every file under `dir` (not through links or junctions, which lead elsewhere), as (path, mtime, size).
+fn files_under(dir: &Path, f: &mut dyn FnMut(String, i64, i64)) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let Ok(m) = e.metadata() else { continue };
+        if m.file_type().is_symlink() {
+            continue;
+        }
+        if m.is_dir() {
+            files_under(&e.path(), f);
+        } else if let Some(p) = e.path().to_str() {
+            let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+            f(p.to_string(), mtime, m.len() as i64);
+        }
+    }
 }
 
 /// Whether the change to `path` changed the index. Most don't (an attribute change, a file with no text, a deleted
 /// temp file never indexed), and then nothing is written: every commit is a new meta.json and fsyncs, even an empty one.
 fn apply(path: &str, w: Waiting) -> bool {
     match w {
-        _ if is_own(path) => false,
+        _ if excluded(path) => false,
+        None if is_under(path) => engine().and_then(|e| e.remove_under(path).map_err(|e| e.to_string())).is_ok_and(|n| n),
         Some((mtime, size)) => engine().ok().and_then(|e| e.get(path)) != Some((mtime, size)) && index_file(path, mtime, size),
         None => forget(path),
     }
 }
 
-fn flush(any: bool) {
-    if any {
-        release_writer(); // commits and closes it, unless the bulk scan is still using it (then commit() below)
-        commit();
-    }
-}
 
 pub fn spawn_consumer(rx: std::sync::mpsc::Receiver<ChangeEvent>) {
     std::thread::spawn(move || {
@@ -832,20 +1023,38 @@ pub fn spawn_consumer(rx: std::sync::mpsc::Receiver<ChangeEvent>) {
             let wait = if waiting { LIVE_BATCH.saturating_sub(first.elapsed()) } else { std::time::Duration::from_secs(3600) };
             match rx.recv_timeout(wait) {
                 Ok(ev) => {
-                    let (path, w) = match ev {
-                        ChangeEvent::Upserted { path, mtime, size } => (path, Some((mtime, size))),
-                        ChangeEvent::Deleted { path } => (path, None),
-                    };
-                    if !is_own(&path) {
-                        let mut pending = PENDING.lock();
+                    // a moved folder's files now, listed before taking the lock (thousands of them take a while)
+                    let mut moved = Vec::new();
+                    if let ChangeEvent::Moved { to, .. } = &ev {
+                        if !excluded(&format!("{to}\\")) {
+                            files_under(Path::new(to), &mut |path, mtime, size| moved.push((path, mtime, size)));
+                        }
+                    }
+                    let mut pending = PENDING.lock();
+                    let mut queue = |path: String, w: Waiting| {
+                        if excluded(&path) {
+                            return;
+                        }
                         if !worth_keeping(&path, w) {
                             pending.remove(path.as_str());
-                            continue;
+                            return;
                         }
                         if pending.is_empty() {
                             first = std::time::Instant::now();
                         }
                         pending.insert(path.into_boxed_str(), w);
+                    };
+                    match ev {
+                        ChangeEvent::Upserted { path, mtime, size } => queue(path, Some((mtime, size))),
+                        ChangeEvent::Deleted { path } => queue(path, None),
+                        // its files: gone from under `from` (one entry for them all, `from\`), and new under `to`,
+                        // read again (the index keeps no text to move)
+                        ChangeEvent::Moved { from, .. } => {
+                            queue(format!("{from}\\"), None);
+                            for (path, mtime, size) in moved {
+                                queue(path, Some((mtime, size)));
+                            }
+                        }
                     }
                     continue;
                 }
@@ -858,7 +1067,9 @@ pub fn spawn_consumer(rx: std::sync::mpsc::Receiver<ChangeEvent>) {
             recent.retain(|_, t| now - *t < HOT_COOLDOWN);
             use std::sync::atomic::Ordering::Relaxed;
             let churn_due = unix_now().saturating_sub(CHURN_SINCE.load(Relaxed)) >= CHURN_BATCH.as_secs();
-            let ready: Vec<Box<str>> = pending.keys().filter(|p| if churny(p) { churn_due } else { !recent.contains_key(*p) }).cloned().collect();
+            // a moved folder's old files go at once, and first: one recreated there since is indexed after
+            let mut ready: Vec<Box<str>> = pending.keys().filter(|p| is_under(p) || if churny(p) { churn_due } else { !recent.contains_key(*p) }).cloned().collect();
+            ready.sort_by_key(|p| !is_under(p));
             let mut any = false;
             for p in ready {
                 let w = pending.remove(&p).unwrap();
@@ -867,12 +1078,20 @@ pub fn spawn_consumer(rx: std::sync::mpsc::Receiver<ChangeEvent>) {
                     recent.insert(p, now);
                 }
             }
-            flush(any);
+            if any {
+                commit();
+            }
             if churn_due {
                 CHURN_SINCE.store(unix_now(), Relaxed);
                 pending.shrink_to_fit(); // the day's churn is gone: its table needn't stay that big
             }
             first = now; // what's still cooling down is looked at again next batch
+            drop(pending);
+            // the merges the commit set off are waited for (closing the writer) without the lock: a big one takes a
+            // minute, and a stop meanwhile still saves what's waiting and the marker (it ends the merge, kept for later)
+            if any {
+                release_writer();
+            }
         }
     });
 }
@@ -957,6 +1176,12 @@ fn is_own(path: &str) -> bool {
     // the whole Mosaic folder: the index, and beside it the skip list and done marker
     let own = OWN.get_or_init(|| format!("{}\\", dir().parent().unwrap_or(&dir()).display()));
     path.get(..own.len()).is_some_and(|p| p.eq_ignore_ascii_case(own))
+}
+
+/// Never content-indexed: Mosaic's own files, and the Recycle Bin (deleting to it is a move there; its files were
+/// indexed again under their `$R…` names).
+fn excluded(path: &str) -> bool {
+    is_own(path) || path.get(2..16).is_some_and(|p| p.eq_ignore_ascii_case(r"\$Recycle.Bin\"))
 }
 
 #[cfg(test)]
@@ -1223,5 +1448,104 @@ mod tests {
         e.remove("C:/notes/todo.txt").unwrap();
         e.commit().unwrap();
         assert_eq!(e.search("milk", 10).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn sweep_drops_only_files_that_are_gone() {
+        let dir = std::env::temp_dir().join(format!("mosaic-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (kept, gone, listed) = (dir.join("kept.txt"), dir.join("gone.txt"), dir.join("listed.txt"));
+        std::fs::write(&kept, "x").unwrap();
+        let e = ram();
+        for f in [&kept, &gone, &listed] {
+            e.upsert(f.to_str().unwrap(), 1, 1, "apple").unwrap();
+        }
+        e.commit().unwrap();
+        // the pass listed it: it isn't looked up on disk
+        assert_eq!(e.sweep(&[path_key(listed.to_str().unwrap())]).unwrap(), 1);
+        e.commit().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut hits: Vec<String> = e.search("apple", 10).unwrap().into_iter().map(|h| h.0).collect();
+        hits.sort();
+        assert_eq!(hits, [kept.to_str().unwrap(), listed.to_str().unwrap()]);
+    }
+
+    #[test]
+    fn a_moved_folders_old_files_go_and_nothing_beside_it() {
+        let e = ram();
+        for p in [r"C:\a\x.txt", r"C:\a\b\y.txt", r"C:\ab\z.txt", r"C:\a b\w.txt", r"C:\a"] {
+            e.upsert(p, 1, 1, "plum").unwrap();
+        }
+        e.commit().unwrap();
+        assert!(e.any_under(r"C:\a\") && !e.any_under(r"C:\q\"));
+        assert!(e.remove_under(r"C:\a\").unwrap());
+        e.commit().unwrap();
+        let mut hits: Vec<String> = e.search("plum", 10).unwrap().into_iter().map(|h| h.0).collect();
+        hits.sort();
+        assert_eq!(hits, [r"C:\a", r"C:\a b\w.txt", r"C:\ab\z.txt"]);
+        assert!(!e.remove_under(r"C:\a\").unwrap()); // nothing left: nothing written
+    }
+
+    #[test]
+    fn the_recycle_bin_is_not_indexed() {
+        assert!(excluded(r"C:\$Recycle.Bin\S-1-5-21-1\$RABC.txt") && excluded(r"D:\$RECYCLE.BIN\x"));
+        assert!(!excluded(r"C:\Users\me\$Recycle.Bin.txt") && !excluded(r"C:\$Recycle.Binder\x"));
+    }
+
+    #[test]
+    fn files_under_lists_every_file_below() {
+        let dir = std::env::temp_dir().join(format!("mosaic-under-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "1").unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), "22").unwrap();
+        let mut got = Vec::new();
+        files_under(&dir, &mut |p, _, size| got.push((p, size)));
+        let _ = std::fs::remove_dir_all(&dir);
+        got.sort();
+        let d = dir.to_str().unwrap();
+        assert_eq!(got, [(format!(r"{d}\a.txt"), 1), (format!(r"{d}\sub\b.txt"), 2)]);
+    }
+
+    #[test]
+    fn tantivys_writing_threads_go_to_background_mode() {
+        let root = std::env::temp_dir().join(format!("mosaic-bg-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let d = Dir { inner: MmapDirectory::open(&root).unwrap(), root: root.clone() };
+        // already in background mode, asking again fails with ERROR_THREAD_MODE_ALREADY_BACKGROUND (400)
+        let again = |d: &Dir, name: &str| {
+            let d = d.clone();
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    drop(tantivy::Directory::open_write(&d, Path::new(&format!("{}.x", std::thread::current().name().unwrap()))).unwrap());
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+                    let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) } != 0;
+                    ok || std::io::Error::last_os_error().raw_os_error() != Some(400)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        let (merge, other) = (again(&d, "merge_thread_0"), again(&d, "content-batch"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!merge, "a merge thread wasn't in background mode");
+        assert!(other, "some other thread was");
+    }
+
+    #[test]
+    fn a_mostly_deleted_segment_is_rewritten() {
+        let e = ram();
+        for i in 0..10 {
+            e.upsert(&format!("C:/d/{i}.txt"), 1, 1, "pear").unwrap();
+        }
+        e.commit().unwrap();
+        // all but one: the writer's threads may have split the 10 over segments, and each that keeps one is then mostly dead
+        for i in 0..9 {
+            e.remove(&format!("C:/d/{i}.txt")).unwrap();
+        }
+        e.release().unwrap(); // commits, and waits for the merge it set off
+        let segs = e.index.searchable_segment_metas().unwrap();
+        assert!(segs.iter().all(|s| s.num_deleted_docs() == 0), "{segs:?}");
+        assert_eq!(segs.iter().map(|s| s.num_docs()).sum::<u32>(), 1);
     }
 }

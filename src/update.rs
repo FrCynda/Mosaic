@@ -1,10 +1,8 @@
-//! Updates: the newest release of FrCynda/Mosaic on GitHub, looked up with the curl.exe Windows ships, now and
+//! Updates: the newest release of FrCynda/Mosaic on GitHub, looked up with Windows' own HTTP client (WinHTTP), now and
 //! every few hours. What the user chose about it (remind later, skip a version, never check) is kept in
 //! `%LOCALAPPDATA%\Mosaic\update.json`. The window that shows it all is `native_update.rs`.
 
 use std::collections::HashMap;
-use std::os::windows::process::CommandExt;
-use std::process::Command;
 use std::sync::{Mutex, Once};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,7 +10,6 @@ use serde::{Deserialize, Serialize};
 
 const API: &str = "https://api.github.com/repos/FrCynda/Mosaic/releases/latest";
 const EVERY: Duration = Duration::from_secs(6 * 3600);
-const NO_WINDOW: u32 = 0x0800_0000;
 
 /// The update's colour: the tab strip's icon, the window's Update now.
 pub const GREEN: u32 = 0x4bc882;
@@ -144,13 +141,53 @@ pub fn plain(md: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
-fn curl(args: &[&str]) -> Option<Vec<u8>> {
-    let o = Command::new("curl.exe").args(["-sfL", "--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "30", "-A", "Mosaic"]).args(args).creation_flags(NO_WINDOW).output().ok()?;
-    o.status.success().then_some(o.stdout)
+/// `url`'s body over HTTPS, redirects followed (a release download goes on to GitHub's file host); `None` for anything
+/// but a 2xx, or 30 s without a byte. In this process, not by a curl.exe it starts: an app that starts Windows' tools
+/// to fetch and run a file is what antivirus behaviour checks look for.
+fn get(url: &str, accept: &str) -> Option<Vec<u8>> {
+    use crate::wz;
+    use windows_sys::Win32::Networking::WinHttp::*;
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_once('/').map_or((rest, "/".to_string()), |(h, p)| (h, format!("/{p}")));
+    unsafe {
+        let s = WinHttpOpen(wz("Mosaic").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0);
+        if s.is_null() {
+            return None;
+        }
+        WinHttpSetTimeouts(s, 30_000, 30_000, 30_000, 30_000);
+        let c = WinHttpConnect(s, wz(host).as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+        let r = if c.is_null() { std::ptr::null_mut() } else { WinHttpOpenRequest(c, wz("GET").as_ptr(), wz(&path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), WINHTTP_FLAG_SECURE) };
+        let mut out = None;
+        let headers = wz(&format!("Accept: {accept}"));
+        if !r.is_null() && WinHttpSendRequest(r, headers.as_ptr(), u32::MAX, std::ptr::null(), 0, 0, 0) != 0 && WinHttpReceiveResponse(r, std::ptr::null_mut()) != 0 {
+            let (mut code, mut len) = (0u32, 4u32);
+            WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), (&mut code as *mut u32).cast(), &mut len, std::ptr::null_mut());
+            if (200..300).contains(&code) {
+                let (mut body, mut buf) = (Vec::new(), vec![0u8; 64 * 1024]);
+                loop {
+                    let mut n = 0u32;
+                    if WinHttpReadData(r, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) == 0 {
+                        break; // cut off: nothing
+                    }
+                    if n == 0 {
+                        out = Some(body);
+                        break;
+                    }
+                    body.extend_from_slice(&buf[..n as usize]);
+                }
+            }
+        }
+        for h in [r, c, s] {
+            if !h.is_null() {
+                WinHttpCloseHandle(h);
+            }
+        }
+        out
+    }
 }
 
 fn fetch() -> Option<Info> {
-    let v: serde_json::Value = serde_json::from_slice(&curl(&["-H", "Accept: application/vnd.github+json", API])?).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&get(API, "application/vnd.github+json")?).ok()?;
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let ours = |u: &&str| u.starts_with("https://github.com/FrCynda/Mosaic/releases/download/");
     let asset = |name: &str| v["assets"].as_array().and_then(|a| a.iter().find(|a| a["name"] == name)).cloned();
@@ -160,7 +197,7 @@ fn fetch() -> Option<Info> {
     let installer = Some(field("browser_download_url")).filter(|u| ours(&u.as_str())).unwrap_or_default();
     // the notes translated, as {"fr": "…markdown…", …}: shown in the UI's language
     let localized: HashMap<String, String> = asset("notes.json")
-        .and_then(|a| a["browser_download_url"].as_str().filter(ours).and_then(|u| curl(&[u])))
+        .and_then(|a| a["browser_download_url"].as_str().filter(ours).and_then(|u| get(u, "*/*")))
         .and_then(|b| serde_json::from_slice::<HashMap<String, String>>(&b).ok())
         .unwrap_or_default()
         .into_iter()
@@ -227,7 +264,7 @@ pub fn install(i: &Info) {
     std::thread::spawn(move || {
         let set = |p| *PROGRESS.lock().unwrap() = p;
         let exe = std::env::temp_dir().join(format!("MosaicSetup-{}.exe", i.version));
-        let got = !i.installer.is_empty() && curl(&["-o", &exe.to_string_lossy(), &i.installer]).is_some() && exe.metadata().is_ok_and(|m| m.len() > 1_000_000);
+        let got = !i.installer.is_empty() && get(&i.installer, "*/*").filter(|b| b.len() > 1_000_000).is_some_and(|b| std::fs::write(&exe, b).is_ok());
         let hash = || {
             use sha2::{Digest, Sha256};
             std::fs::read(&exe).map(|b| Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect::<String>()).unwrap_or_default()
@@ -276,5 +313,15 @@ mod tests {
     #[test]
     fn notes_lose_their_markdown() {
         assert_eq!(plain("## New\n- **Fast** [tabs](http://x)\n* `code`\n"), "New\n• Fast tabs\n• code");
+    }
+
+    // the network: cargo test --release -- --ignored
+    #[test]
+    #[ignore]
+    fn the_latest_release_downloads_whole() {
+        use sha2::{Digest, Sha256};
+        let i = fetch().unwrap();
+        let b = get(&i.installer, "*/*").unwrap();
+        assert_eq!(Sha256::digest(&b).iter().map(|x| format!("{x:02x}")).collect::<String>(), i.sha256);
     }
 }

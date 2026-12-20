@@ -159,6 +159,15 @@ fn read(dir: &str) -> Result<Vec<Hit>, String> {
     Ok(rd.flatten().filter_map(|e| entry(&format!("{base}\\{}", e.file_name().to_string_lossy()), e.metadata().ok()?)).collect())
 }
 
+/// `h`'s created and accessed times read from the disk, when the index didn't have them.
+pub fn disk_dates(h: &mut Hit) {
+    if h.created == 0 {
+        if let Some(e) = std::fs::metadata(&h.path).ok().and_then(|m| entry(&h.path, m)) {
+            (h.created, h.accessed) = (e.created, e.accessed);
+        }
+    }
+}
+
 /// The file or folder at `path`, as a hit.
 fn entry(path: &str, m: std::fs::Metadata) -> Option<Hit> {
     let ms = |ft: u64| if ft == 0 { 0 } else { (ft / 10_000) as i64 - 11_644_473_600_000 };
